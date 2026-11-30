@@ -37,6 +37,30 @@ swap_gb() {  # swap in use
 }
 load1() { if [ "$OS" = Darwin ]; then sysctl -n vm.loadavg | awk '{print $2}'; else cut -d' ' -f1 /proc/loadavg; fi; }
 cpus() { if [ "$OS" = Darwin ]; then sysctl -n hw.ncpu; else nproc; fi; }
+# ── CI runner jobs: work this machine does outside scaleout's queue ──
+# A GitHub Actions runner starts one Runner.Worker per job it runs (only Runner.Listener while it waits). Runners are installed
+# in a different place on every machine, so the processes are counted, not folders.
+CI_PROC="${SCALEOUT_CI_PROC:-Runner.Worker}"
+ci_pids() { pgrep -x "$CI_PROC" 2>/dev/null; }
+ci_jobs() { ci_pids | wc -l | tr -d ' '; }
+ci() {  # {"jobs":N,"cpu":P,"runners":["name",…]}: the CI jobs running here now, the CPU of their process trees (100 = one core)
+  # and their runners' names (the runner's folder, from the worker's path: <runner>/bin/Runner.Worker)
+  local pids p a names="" n=0 cpu=0
+  pids="$(ci_pids | tr '\n' ' ')"
+  for p in $pids; do
+    n=$((n + 1))
+    a="$(ps -o args= -p "$p" 2>/dev/null)"
+    case "$a" in
+      */"$CI_PROC"*) a="${a%%/"$CI_PROC"*}"; a="${a%/*}"; a="$(printf '%s' "${a##*/}" | tr -cd 'A-Za-z0-9._-')"; [ -n "$a" ] && names="$names\"$a\"," ;;
+    esac
+  done
+  if [ "$n" -gt 0 ]; then
+    cpu="$(LC_ALL=C ps -A -o pid=,ppid=,pcpu= 2>/dev/null | awk -v w=" $pids" '
+      {par[$1] = $2; cpu[$1] = $3}
+      END {for (p in par) {q = p; d = 0; while ((q in par) && d++ < 64) {if (index(w, " " q " ")) {s += cpu[p]; break}; q = par[q]}}; printf "%d", s}')"
+  fi
+  printf '{"jobs":%s,"cpu":%s,"runners":[%s]}' "$n" "${cpu:-0}" "${names%,}"
+}
 gpu() {  # {"util":..,"mem_used_mb":..,"mem_total_mb":..,"temp":..,"name":".."} of the first graphics card, or null when it cannot be read
   local q u a f x out=""
   if [ "$OS" = Darwin ]; then   # memory is shared with the machine on Apple silicon: only how busy it is
@@ -256,9 +280,10 @@ case "$verb" in
     if [ -s "$B/guide.md.new" ]; then mv -f "$B/guide.md.new" "$B/guide.md"; else rm -f "$B/guide.md.new" "$B/guide.md"; fi
     echo ok ;;
   metrics)
-    printf '{"os":"%s","arch":"%s","host":"%s","mem_free_pct":%s,"mem_total_gb":%s,"swap_gb":%s,"disk_free_gb":%s,"work_free_gb":%s,"load":%s,"cpus":%s,"gpu":%s,"running":%s,"queued":%s,"runner":%s,"agents":%s,"devices":%s,"claude":%s,"caps":%s,"skills_hash":"%s","version":"%s"}\n' \
+    printf '{"os":"%s","arch":"%s","host":"%s","mem_free_pct":%s,"mem_total_gb":%s,"swap_gb":%s,"disk_free_gb":%s,"work_free_gb":%s,"load":%s,"cpus":%s,"gpu":%s,"running":%s,"queued":%s,"runner":%s,"agents":%s,"devices":%s,"claude":%s,"caps":%s,"ci":%s,"skills_hash":"%s","version":"%s"}\n' \
       "$(j "$OS")" "$(uname -m)" "$(j "$(hostname)")" "$(mem_free_pct)" "$(mem_total_gb)" "$(swap_gb)" "$(disk_free_gb "$HOME")" \
-      "$(disk_free_gb "${WORK_ROOT:-$HOME}")" "$(load1)" "$(cpus)" "$(gpu)" "$(running_jobs)" "$(queued_jobs)" "$(runner_ok)" "$(agents)" "$(devices)" "$(claude_now)" "$(caps)" "$(skills_hash)" "$VERSION" ;;
+      "$(disk_free_gb "${WORK_ROOT:-$HOME}")" "$(load1)" "$(cpus)" "$(gpu)" "$(running_jobs)" "$(queued_jobs)" "$(runner_ok)" "$(agents)" "$(devices)" "$(claude_now)" "$(caps)" "$(ci)" "$(skills_hash)" "$VERSION" ;;
+  ci) ci; echo ;;   # the CI jobs running here now (also part of metrics)
 
   submit)  # submit <jid> <agent> <timeout_min> <workdir> [resume-session-id] [model] [effort]   (prompt on stdin)
     jid="$1"; d="$B/jobs/$jid"; mkdir -p "$d" "$B/queue"
@@ -356,12 +381,15 @@ PY
     echo "removed $n, work trees $(reclaim_wts 0 "$days"), xcode caches $(dd_drop orphans)" ;;
 
   cleanup)  # cleanup [aggressive|deep] [GB wanted, default 20]  — free disk safely; prints GB before -> after
-    before="$(disk_free_gb)"; want="${2:-20}"
+    before="$(disk_free_gb)"; want="${2:-20}"; ci_n="$(ci_jobs)"
     "$0" gc 1 >/dev/null
     rm -rf "$B"/jobs/*/out.prev 2>/dev/null
     for p in "$HOME/Library/Caches/pip" "$HOME/.cache/pip" "$HOME/Library/Caches/Homebrew" "$HOME/.cache/yarn" \
              "$HOME/Library/Developer/Xcode/DerivedData" "$HOME/.npm/_cacache" "$HOME/.cache/go-build"; do
-      [ -d "$p" ] && rm -rf "$p" 2>/dev/null
+      [ -d "$p" ] || continue
+      # a CI job building for iOS right now keeps its build there: removing it breaks that build. It goes at the next cleanup.
+      case "$p" in */DerivedData) if [ "$ci_n" -gt 0 ]; then echo "kept Xcode build caches (DerivedData): $ci_n CI job(s) running here"; continue; fi ;; esac
+      rm -rf "$p" 2>/dev/null
     done
     wts="$(reclaim_wts "$want")"   # idle repo work trees, least recently used first, until <GB wanted> is free
     if [ "${1:-}" = deep ] || { [ "${1:-}" = aggressive ] && [ "$(disk_free_gb)" -lt "$want" ]; }; then   # caches under $HOME only — rebuilt on demand
@@ -469,6 +497,8 @@ PY
     m="${1:-20}"; st="$B/reap.active"
     s="$(booted_sims)"; e="$(running_emus)"
     if [ -z "$s$e" ]; then rm -f "$st"; echo "nothing running"; exit 0; fi
+    # a CI job runs here: a simulator or emulator it started (and uses between its test steps) cannot be told from an idle one
+    if [ "$(ci_jobs)" -gt 0 ]; then touch "$st"; echo "in use (CI job running)"; exit 0; fi
     # pgrep patterns are extended regexes already (macOS pgrep has no -E)
     if pgrep -f "$TEST_RE" >/dev/null 2>&1 || [ "$(running_jobs)" -gt 0 ]; then touch "$st"; echo "in use"; exit 0; fi
     [ -f "$st" ] || { touch "$st"; echo "idle clock started"; exit 0; }

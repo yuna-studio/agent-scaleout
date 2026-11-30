@@ -123,10 +123,16 @@ current. It carries:
   one at a time. `SCALEOUT_LOCAL=1` in a command bypasses it (a device attached here). `~/.config/scaleout/hook.conf`:
   `OFFLOAD=always` (default) · `OFFLOAD=pressure` (only when this machine has less than `MIN_FREE` % memory free or load
   above `MAX_LOAD_PER_CPU` × cores, defaults 25 and 3) · `OFFLOAD=off`.
+  While this machine is busy (a GitHub Actions job runs on it, or its load is at `MAX_LOAD_PER_CPU` × cores), the test
+  runners that otherwise stay here as quick checks (`vitest`, `jest`, `pytest`, `go test`, `dotnet test`, `bun test`, also
+  behind `npx`, `uv run`, `timeout` …) are refused too, with a three-line message, as long as a node can take them right
+  now. Only a command whose own first program is a test runner counts: reading, editing, git, grep and `analyze` always
+  pass, and so does everything when the hook cannot tell. `BUSY_TESTS=off` in `hook.conf` turns this off.
 - **Rules for every session** (`SessionStart`): what to keep here (conversation, edits, quick checks), what to send to the
   pool, and how: split independent items, queue them all with `scaleout submit`, keep working, collect with
   `scaleout wait`. Items do not have to stay in the session.
-- **Record of heavy commands run here** (`PostToolUse`): `scaleout top` shows them next to the jobs.
+- **Record of heavy commands run here** (`PostToolUse`): `scaleout top` shows them next to the jobs, and
+  `scaleout insights` counts them (how many ran while this machine was busy).
 - **The `scaleout` subagent** relays one task to the pool and returns the report verbatim; start one per item, several
   in one message. **`/scaleout:status`**, **`/scaleout:top`**, **`/scaleout:usage`**.
 
@@ -160,6 +166,8 @@ Write tasks so they stand alone — the node's agent has not seen your conversat
 | free memory when a job starts | `< 12 %` | the node holds the job (never starts a second agent into swap); after 10 min the orchestrator moves it to another node |
 | phones attached | — | `android-device` / `ios-device` jobs go only to nodes with a free phone of that kind, one job per phone |
 | CPU load | 1-minute load above `max_load_per_cpu` (2) × cores | no new jobs, busy or idle (the load may be someone else's, e.g. CI); the node runner checks the same before starting one |
+| CI runner jobs on a machine | a `Runner.Worker` process (a GitHub Actions runner starts one per job) | counted with the machine's metrics and shown apart from the queue's jobs (`top`, `status`, `insights`); a job kept off that machine by its load says so (`waits: … 1 CI job (runner-a, 2.8 cores) running there`). While one runs there: disk cleanup keeps the Xcode build caches (DerivedData) and says so, the idle node stops no simulator, emulator or build daemon (it looks again the next time it is idle), and the 20-minute idle simulator shutdown passes over the machine |
+| simulators, emulators, build daemons left running | node idle | the node stops what its jobs started and only that: simulators and emulators that were not running when it got busy, and Gradle / Kotlin daemons whose environment carries a scaleout job id and no mark of CI (`GITHUB_ACTIONS`, a runner's work folder). A daemon whose environment cannot be read stays. `KEEP_DEVICES=1` in `node.conf` keeps everything |
 | CPU units | node: `cpu_slots` from `scaleout bench` (M1 2, M4 3, M4 Pro 5); job: 2 for builds, test suites, simulators, emulators (guessed from tags and the task text), else 1, or `--cpu N` | a busy node gets another job only while its units are free, or while its load is below its core count (a heavy job in a quiet phase leaves room) |
 | node too loaded to answer | `ctl metrics` times out, but it answered within `offline_grace_min` | `busy`, not offline: no new job, running jobs stay; offline only when it stays silent past the grace |
 
@@ -285,12 +293,20 @@ scaleout top          # live: orchestrator + nodes (memory, swap, disk, load, jo
 scaleout usage        # Claude tokens of every machine (all sessions there): today / 7 / 30 days, the days as grass, jobs per machine
 scaleout rename macbook studio   # your own name for a machine (orchestrator and node are roles); commands take either
 scaleout insights     # last 7 days from the logs: strain and bottleneck per machine, waits and their reasons,
-                      #   parallel speed-up per day, memory reserved vs used, failures by cause, and suggestions
+                      #   work outside the queue (CI jobs, commands run in sessions), parallel speed-up per day,
+                      #   memory reserved vs used, failures by cause, and suggestions
 scaleout unblock pc   # let a node's agent take jobs again after signing it in (a usage limit lifts by itself)
 ```
 `top` has an **EFFICIENCY** panel: per machine how full each gate is (jobs / cap, load / 2× cores, memory), which one
 binds, and its benchmark score scaled by the room it has left (live capacity); then the pool's use, why jobs wait and how
 long they waited today.
+
+**Work outside the queue.** A machine can be full with no job on it, because a GitHub Actions runner on it is building.
+Each machine counts the CI jobs it runs now (its `Runner.Worker` processes with their runner names and CPU; GitHub is not
+asked). `top` shows `ci2` (two jobs) next to the machine's state and a `◆ GitHub Actions` line per machine in WORK, `status` gets a
+`ci` column, and `insights` has an **OUTSIDE THE QUEUE** block: about how long each machine ran CI jobs (from the 5-minute
+samples) and the heavy commands sessions ran on this machine themselves. With no CI job running, every view looks as
+before. Nodes older than 0.9.22 and Windows nodes report none.
 
 **Not lost, not stuck.** A job whose node stops reporting is retried elsewhere; one whose agent hit a usage limit or lost its
 login is moved to another machine and that agent is skipped until the limit resets (`scaleout status` shows it). Claude
@@ -418,6 +434,9 @@ scaleout runner ls --org my-org
 scaleout runner remove build-01 --org my-org
 ```
 Runners live in `~/.scaleout/gh-runners/` on the node and run as the node user (launchd / systemd --user).
+The jobs a runner takes are outside scaleout's queue (any GitHub Actions runner on the machine, not only these):
+`scaleout top` shows them (`ci2` on the machine's row), and while one runs scaleout leaves that machine's Xcode build caches, simulators,
+emulators and build daemons alone (see [Resource guard](#resource-guard--self-healing)).
 
 ## Security
 

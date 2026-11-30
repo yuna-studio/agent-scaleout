@@ -43,9 +43,12 @@ def main():
         cmd = str(ti.get("command") or "")
         m = HEAVY.search(cmd)
         os.makedirs(DIR, exist_ok=True)
-        write(path, {"id": tid, "session": str(h.get("session_id") or ""), "cwd": str(h.get("cwd") or os.getcwd()),
-                     "cmd": cmd[:400], "what": re.sub(r"\s*\d*>.*$", "", (m.group(0) if m else cmd.split("\n")[0])).strip()[:80],
-                     "background": bool(ti.get("run_in_background")), "started": time.time(), "status": "running"})
+        rec = {"id": tid, "session": str(h.get("session_id") or ""), "cwd": str(h.get("cwd") or os.getcwd()),
+               "cmd": cmd[:400], "what": re.sub(r"\s*\d*>.*$", "", (m.group(0) if m else cmd.split("\n")[0])).strip()[:80],
+               "background": bool(ti.get("run_in_background")), "started": time.time(), "status": "running"}
+        if os.environ.get("SCALEOUT_BUSY"):   # this machine was busy just then (a CI job running here, or its load full)
+            rec["busy"] = os.environ["SCALEOUT_BUSY"][:120]
+        write(path, rec)
         return
     if what != "end" or not os.path.exists(path):
         return

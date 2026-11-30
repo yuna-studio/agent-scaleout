@@ -34,7 +34,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-VERSION = "0.9.21"
+VERSION = "0.9.22"
 HOME = Path.home()
 CONF_DIR = Path(os.environ.get("SCALEOUT_CONF", HOME / ".config" / "scaleout"))
 STATE_DIR = Path(os.environ.get("SCALEOUT_STATE", HOME / ".local" / "state" / "scaleout"))
@@ -907,6 +907,45 @@ def node_state_path(name: str) -> Path:
     return STATE_DIR / "nodes" / f"{name}.json"
 
 
+# CI runner jobs: work a machine does outside scaleout's queue. A GitHub Actions runner starts one Runner.Worker per job it
+# runs (only Runner.Listener while it waits); each machine counts them in its metrics (node/unix/ctl.sh ci).
+CI_PROC = os.environ.get("SCALEOUT_CI_PROC", "Runner.Worker")
+
+
+def ci_of(st: Dict[str, Any]) -> Tuple[int, float, List[str]]:
+    """(jobs, cores in use, runner names): the CI jobs a machine is running now, from its metrics. A node older than 0.9.22
+    (and a Windows node) does not report them and reads as none."""
+    ci = st.get("ci")
+    if not isinstance(ci, dict):
+        return 0, 0.0, []
+    try:
+        jobs, cores = max(0, int(ci.get("jobs") or 0)), max(0.0, float(ci.get("cpu") or 0)) / 100
+    except (TypeError, ValueError):
+        return 0, 0.0, []
+    names = ci.get("runners") if isinstance(ci.get("runners"), list) else []
+    return jobs, cores, [str(x) for x in names if x]
+
+
+def ci_text(st: Dict[str, Any]) -> str:
+    """'2 CI jobs (runner-a, runner-b, 3.1 cores)', or '' when the machine runs none."""
+    jobs, cores, names = ci_of(st)
+    if not jobs:
+        return ""
+    more = ", ".join(names + ([f"{cores:.1f} cores"] if cores >= 0.05 else []))
+    return f"{jobs} CI job{'s' if jobs != 1 else ''}" + (f" ({more})" if more else "")
+
+
+def local_ci() -> Dict[str, Any]:
+    """The CI jobs running on this machine now, counted the way a node counts them. For an orchestrator that is not a node
+    itself (`scaleout local on` makes it one, and then its metrics carry them)."""
+    try:
+        r = run(["bash", str(PKG_ROOT / "node" / "unix" / "ctl.sh"), "ci"], timeout=10)
+        ci = json.loads(r.stdout.decode().strip().splitlines()[-1])
+        return ci if isinstance(ci, dict) else {}
+    except Exception:   # never in the way of the view that asked
+        return {}
+
+
 def refresh_metrics(cfg: Dict[str, Any], names: Optional[List[str]] = None, max_age: Optional[int] = None) -> Dict[str, Dict[str, Any]]:
     max_age = cfg["defaults"]["metrics_ttl_s"] if max_age is None else max_age
     names = names or [n for n, v in cfg["nodes"].items() if not v.get("pending")]
@@ -983,6 +1022,9 @@ def local_reap(idle_min: int) -> Optional[str]:
         return None
     if run(["pgrep", "-f", TEST_RE], timeout=10).returncode == 0:   # extended regex already; macOS pgrep has no -E
         marker.touch()
+        return None
+    if run(["pgrep", "-x", CI_PROC], timeout=10).returncode == 0:
+        marker.touch()   # a CI job runs here: a simulator it booted (and uses between its test steps) cannot be told from an idle one
         return None
     if not marker.exists():
         marker.touch()
@@ -1637,13 +1679,14 @@ def pick_node(cfg: Dict[str, Any], j: Dict[str, Any], metrics: Dict[str, Dict[st
                 why[name] = f"memory {free_gb:.1f} GB free, job needs {job_mem_gb(j, name):.1f}"
                 continue   # an idle node always takes one job: its own memory guard still protects it
         limit = float(cfg["defaults"].get("max_load_per_cpu", 2)) * max(int(st.get("cpus", 1) or 1), 1)
+        ci_note = f", {ci_text(st)} running there" if ci_of(st)[0] else ""   # the load is not the queue's: say whose it is
         if float(st.get("load", 0) or 0) > limit:
-            why[name] = f"load {float(st.get('load', 0)):.1f} > {limit:g}"
+            why[name] = f"load {float(st.get('load', 0)):.1f} > {limit:g}{ci_note}"
             continue       # CPU is the limit too (three E2E runs on 8 cores pushed load to 300); also when the load is not ours (CI)
         units = int(n.get("cpu_slots") or 2)
         cores = max(int(st.get("cpus", 1) or 1), 1)
         if busy and cpu_used.get(name, 0) + job_cpu(j) > units and float(st.get("load", 0) or 0) >= cores:
-            why[name] = f"CPU units full ({cpu_used.get(name, 0)}/{units}, load {float(st.get('load', 0)):.1f})"
+            why[name] = f"CPU units full ({cpu_used.get(name, 0)}/{units}, load {float(st.get('load', 0)):.1f}{ci_note})"
             continue       # units full and the cores really busy; a heavy job in a quiet phase (load < cores) leaves room
         gpu = (kind == "gpu" or wants_gpu(cfg, name, j)) if st.get("gpu") else False
         if gpu and busy and gpu_full(st):
@@ -2116,6 +2159,14 @@ def sample_history(metrics: Dict[str, Dict[str, Any]], cfg: Optional[Dict[str, A
     row = {"t": int(now()), "orch": {k: me.get(k) for k in ("load", "cpus", "mem_free_pct", "swap_gb")},
            "nodes": {n: {"load": st.get("load"), "cpus": st.get("cpus"), "mem_free_pct": st.get("mem_free_pct"), "gpu": gpu_of(st), "swap_gb": st.get("swap_gb"),
                          "running": st.get("running"), "online": st.get("online")} for n, st in metrics.items()}}
+    # CI jobs running now (work outside the queue): `scaleout insights` adds the samples up to how long each machine was busy with them
+    for n, st in metrics.items():
+        if st.get("online") and ci_of(st)[0]:
+            row["nodes"][n].update({"ci": ci_of(st)[0], "ci_cores": round(ci_of(st)[1], 1)})
+    if cfg is None or not any(v.get("local") for v in cfg["nodes"].values()):   # an orchestrator that is not a node itself
+        mine = {"ci": local_ci()}
+        if ci_of(mine)[0]:
+            row["orch"].update({"ci": ci_of(mine)[0], "ci_cores": round(ci_of(mine)[1], 1)})
     if cfg:
         jobs = all_jobs()
         running: Dict[str, int] = {}
@@ -2644,8 +2695,17 @@ def direct_runs(keep_days: int = 7) -> List[Dict[str, Any]]:
             st = "lost"
         out.append({"id": "s-" + str(r.get("id", p.stem))[-10:], "node": LOCAL, "status": st, "direct": True,
                     "created": started, "dispatched_at": started, "finished_at": r.get("finished") if st != "running" else None,
-                    "what": r.get("what") or r.get("cmd", ""), "cwd": r.get("cwd", ""), "session": r.get("session", "")})
+                    "what": r.get("what") or r.get("cmd", ""), "cwd": r.get("cwd", ""), "session": r.get("session", ""),
+                    "busy": r.get("busy", "")})
     return out
+
+
+def direct_kind(what: Any) -> str:
+    """'flutter test', 'xcodebuild', 'npm run': the kind of a heavy command a session ran here, for counting."""
+    w = str(what or "").split()
+    if not w:
+        return "-"
+    return os.path.basename(w[0]) + (" " + w[1].split("/")[0] if len(w) > 1 and not w[1].startswith("-") else "")
 
 
 def cmd_jobs(a) -> None:
@@ -2948,6 +3008,10 @@ def cmd_insights(a) -> None:
             if top == "memory":
                 tips.append(f"{label_of(cfg, name)} is often full on memory ({pct(len(busy) / len(st))} of the time): memory decides how many "
                             "jobs run there. More RAM there, or fewer emulator jobs at once, would let more run.")
+            elif top == "cpu" and sum(1 for x in busy if x.get("ci")) >= len(busy) / 2:
+                tips.append(f"{label_of(cfg, name)} is often CPU-bound ({pct(len(busy) / len(st))} of the time), and a CI job was running there in "
+                            f"{pct(sum(1 for x in busy if x.get('ci')) / len(busy))} of those samples: the load is its CI runner's, not the queue's. "
+                            "Fewer runners there, or CI on another machine, frees it; a smaller share for scaleout jobs does not.")
             elif top == "cpu":
                 tips.append(f"{label_of(cfg, name)} is often CPU-bound ({pct(len(busy) / len(st))} of the time): lower its share "
                             f"(scaleout config --node {name} --max-jobs N) so heavy builds spread to other machines.")
@@ -2983,6 +3047,43 @@ def cmd_insights(a) -> None:
             wall = merge_intervals(iv)
             par.append(f"{day} {sum(b - x for x, b in iv) / wall:.1f}x" if wall else f"{day} -")
         say("  running in parallel (job time / wall time): " + " · ".join(par[-7:]))
+    say("")
+    # work that filled the machines without going through the queue: CI runner jobs (a sample every 5 minutes says how many
+    # ran, so samples x 5 min is about how long) and heavy commands the sessions ran on this machine themselves
+    outside: List[str] = []
+    ci_parts: List[str] = []
+    orch_is_node = any(v.get("local") for v in cfg["nodes"].values())
+    for name in ([] if orch_is_node else [LOCAL]) + sorted(cfg["nodes"], key=lambda x: (not cfg["nodes"][x].get("local"), x)):
+        samples = [(r.get("nodes") or {}).get(name) or {} for r in rows] if name in cfg["nodes"] else [r.get("orch") or {} for r in rows]
+        seen = [x for x in samples if x.get("online") or (name not in cfg["nodes"] and x)]
+        hit = [x for x in seen if x.get("ci")]
+        if not hit:
+            continue
+        cores = [float(x["ci_cores"]) for x in hit if x.get("ci_cores")]
+        ci_parts.append(f"{label_of(cfg, name)} about {fmt_dur(len(hit) * 300)} ({pct(len(hit) / len(seen))} of its samples, up to {max(int(x['ci']) for x in hit)} at once"
+                        + (f", {sum(cores) / len(cores):.1f} cores" if cores else "") + ")")
+        if len(hit) / len(seen) >= 0.2 and len(hit) >= 6:
+            tips.append(f"{label_of(cfg, name)} ran CI jobs in {pct(len(hit) / len(seen))} of the samples: that work is outside the queue, so it can be full "
+                        "with no job on it. `scaleout top` shows it as ciN (N jobs); meanwhile new jobs go to other machines and sessions' tests go to the pool.")
+    if ci_parts:
+        outside.append("CI runner jobs (GitHub Actions): " + " · ".join(ci_parts))
+    direct = [j for j in direct_runs() if j.get("created", 0) >= since]
+    if direct:
+        took = sorted(max(0.0, j["finished_at"] - j["created"]) for j in direct if j.get("finished_at"))
+        by_kind: Dict[str, int] = {}
+        for j in direct:
+            by_kind[direct_kind(j.get("what"))] = by_kind.get(direct_kind(j.get("what")), 0) + 1
+        while_busy = sum(1 for j in direct if j.get("busy"))
+        outside.append(f"heavy commands sessions ran on this machine: {len(direct)}" + (f", {fmt_dur(sum(took))} in all, longest {fmt_dur(took[-1])}" if took else "")
+                       + (f", {while_busy} while it was busy (CI job or full load)" if while_busy else "")
+                       + ": " + " · ".join(f"{k} {v}" for k, v in sorted(by_kind.items(), key=lambda kv: -kv[1])[:6])
+                       + (" (kept 7 days)" if days > 7 else ""))
+        if while_busy >= 3:
+            tips.append(f"{while_busy} heavy command(s) ran in sessions on this machine while it was busy (SCALEOUT_LOCAL=1, or no node had room): "
+                        "tests and builds like these are the ones to send to the pool.")
+    say(c("OUTSIDE THE QUEUE", C_ACCENT, bold=True) + "  " + (outside[0] if outside else "no CI runner job in the samples (counted from 0.9.22 on), no heavy command run in a session here"))
+    for line in outside[1:]:
+        say("  " + line)
     say("")
     kinds: Dict[str, List[Tuple[float, float]]] = {}
     for j in jobs:
@@ -3219,16 +3320,21 @@ def cmd_status(a) -> None:
     metrics = refresh_metrics(cfg, names, max_age=0)
     say(f"orchestrator {socket.gethostname().split('.')[0]} · agent-scaleout {VERSION}")
     nw = name_w(cfg, 16)
-    say(f"{'machine':<{nw}}{'role':<14}{'os':<14}{'state':<12}{'route':<8}{'mem free':>9}{'disk free':>11}{'load':>8}{'gpu':>6}{'jobs':>7}  {'devices':<9}agents")
+    ci = {name: st for name, st in metrics.items() if st.get("online") and ci_of(st)[0]}   # machines running CI jobs: a column only then
+    say(f"{'machine':<{nw}}{'role':<14}{'os':<14}{'state':<12}{'route':<8}{'mem free':>9}{'disk free':>11}{'load':>8}{'gpu':>6}{'jobs':>7}"
+        + (f"{'ci':>4}" if ci else "") + f"  {'devices':<9}agents")
     for name in sorted(metrics):
         st = metrics[name]
         h = node_health(cfg, name, st)
         h = "on hold" if h == "ok" and held(cfg["nodes"].get(name, {})) else h
         route = "-" if not st.get("online") else ("local" if cfg["nodes"].get(name, {}).get("local") else "lan" if str(st.get("route", "")).endswith("-lan") else "tunnel")
         say(f"{pad(label_of(cfg, name), nw)}{role_of(cfg, name):<14}{fmt_os(st, cfg['nodes'].get(name)):<14}{pad(c(h, C_OK if h == 'ok' else C_WARN), 12)}{route:<8}{str(st.get('mem_free_pct', '-')) + '%':>9}{str(st.get('disk_free_gb', '-')) + 'GB':>11}"
-            f"{str(st.get('load', '-')):>8}{fmt_gpu(st):>6}{str(st.get('running', 0)) + '+' + str(st.get('queued', 0)):>7}  {fmt_devices(st):<9}{','.join(st.get('agents') or []) or '-'}")
+            f"{str(st.get('load', '-')):>8}{fmt_gpu(st):>6}{str(st.get('running', 0)) + '+' + str(st.get('queued', 0)):>7}"
+            + (f"{ci_of(st)[0] if name in ci else '-':>4}" if ci else "") + f"  {fmt_devices(st):<9}{','.join(st.get('agents') or []) or '-'}")
     q = [j for j in all_jobs() if j.get("status") in ("queued", "dispatched", "running")]
     say(f"queue: {sum(1 for j in q if j['status'] == 'queued')} waiting · {sum(1 for j in q if j['status'] != 'queued')} running")
+    if ci:   # GitHub Actions jobs on a machine's own runner: they fill the machine, and the queue above knows nothing of them
+        say("outside the queue: " + " · ".join(f"{label_of(cfg, name)} {ci_text(st)}" for name, st in sorted(ci.items())))
     say("spec (placing weighs these with the free % above; `scaleout spec --for TEXT` shows where a job would go):")
     for name in sorted(metrics):
         say(f"  {pad(label_of(cfg, name), nw)}{spec_line(cfg, name, metrics[name])}")
@@ -5099,7 +5205,7 @@ def machine_gates(cfg: Dict[str, Any], name: str, st: Dict[str, Any], busy: int)
 
 WAIT_WORDS = (("memory", "memory"), ("cpu load", "load "), ("job slots", "job(s) running"), ("needs a Mac", "lacks mac"),
               ("needs a Mac", "lacks xcode"), ("needs a phone", "phone"), ("agent limit", "usage limit"),
-              ("signed out", "signed out"), ("offline", "offline"), ("disk", "disk"))
+              ("signed out", "signed out"), ("offline", "offline"), ("disk", "disk"), ("CI jobs", " ci job"))
 
 
 def wait_reasons(text: str) -> List[str]:
@@ -5189,19 +5295,26 @@ def top_lines(cfg: Dict[str, Any], lu: "LocalUsage", interval: int, width: int =
         load = float(st.get("load") or 0)
         lc = C_OK if load < cpus else C_WARN if load < cpus * 2 else C_BAD
         dot = c("●", C_OK if h == "ok" else C_BAD if h.startswith(("off", "down", "unreach")) else C_WARN)
+        tag = f" ci{ci_of(st)[0]}" if ci_of(st)[0] and h == "ok" else ""   # CI jobs running there, outside the queue (WORK has the line)
         return (pad(c(name, C_TEXT, bold=True), nw) + pad(c(role, C_VIOLET if role == "orchestrator" else C_DIM), 13) + pad(os_s, 12)
-                + pad(dot + " " + c(h, C_OK if h == "ok" else C_WARN), 9)
+                + pad(dot + " " + c(h, C_OK if h == "ok" else C_WARN) + c(tag, C_VIOLET), 9)
                 + meter(free, 6, level_color(free)) + f"{str(int(free)) + '%':>5} " + f"{swap:>6}" + f"{str(st.get('disk_free_gb', '?')) + 'G':>6}"
                 + "  " + meter(min(100, load / (cpus * 2) * 100), 4, lc) + c(f"{load:>4.1f}", lc) + c(f"/{cpus:<2}", C_DIM) + c(f"{fmt_gpu(st):>5}", C_ACCENT if gpu_of(st) else C_DIM)
                 + f"{str(st.get('running', 0)) + '+' + str(st.get('queued', 0)):>6}  {fmt_devices(st)}")
 
+    ci_rows: List[Tuple[str, Dict[str, Any]]] = []   # machines running CI jobs now, for the WORK panel
     if not local:
+        me["ci"] = local_ci()
+        if ci_of(me)[0]:
+            ci_rows.append((LOCAL, me))
         rows.append(machine(label_of(cfg, LOCAL), "orchestrator", fmt_os({"os": platform.system(), "arch": platform.machine()}), "ok",
                             {**me, "running": "-", "queued": "-"}, f"{me.get('swap_gb', '-')}G"))
     for name in sorted(cfg["nodes"], key=lambda x: (x not in local, x)):
         st = read_json(node_state_path(name), {})
         h = node_health(cfg, name, st) if cfg["nodes"][name].get("pending") is not True else "pending"
         age = int(now() - st.get("ts", 0)) if st.get("ts") else None
+        if st.get("online") and ci_of(st)[0] and age is not None and age < 180:   # as fresh as what the offload hook goes by
+            ci_rows.append((name, st))
         if age is not None and age >= 90:
             h = f"{h} {age // 60}m"
         rows.append(machine(label_of(cfg, name), role_of(cfg, name), fmt_os(st, cfg["nodes"][name]), h[:7], st,
@@ -5221,10 +5334,17 @@ def top_lines(cfg: Dict[str, Any], lu: "LocalUsage", interval: int, width: int =
     waiting, running = sum(1 for j in active if j["status"] == "queued"), sum(1 for j in active if j["status"] != "queued")
     ok, bad = sum(1 for j in done_today if j["status"] == "done"), sum(1 for j in done_today if j["status"] == "failed")
     in_s = sum(1 for j in active if j.get("direct"))
+    ci_n = sum(ci_of(st)[0] for _, st in ci_rows)
     rows = [c("●", C_ACCENT) + f" running {c(running, C_ACCENT if running else C_DIM, bold=True)}"
             + (c(f" ({in_s} in sessions)", C_DIM) if in_s else "") + "   " + c("◌", C_WARN) + f" waiting {c(waiting, C_WARN if waiting else C_DIM, bold=True)}   "
             + c("✔", C_OK) + f" finished today {c(ok, C_OK if ok else C_DIM, bold=True)}   " + c("✖", C_BAD) + f" failed today {c(bad, C_BAD if bad else C_DIM, bold=True)}"
+            + (("   " + c("◆", C_VIOLET) + f" CI jobs {c(ci_n, C_VIOLET, bold=True)}") if ci_n else "")
             + c(f"   ▸ = run in a session, not through scaleout", C_DIM)]
+    for name, st in ci_rows:   # GitHub Actions jobs on a machine's own runner: they fill it, and the queue knows nothing of them
+        n, cores, names = ci_of(st)
+        rows.append(c("◆", C_VIOLET) + " " + c(f"{'GitHub Actions':<15}", C_DIM) + "  " + pad(label_of(cfg, name), nw + 1) + pad(c("running", C_VIOLET), 11)
+                    + c(f"{n} CI job{'s' if n != 1 else ''}", C_TEXT) + c(" outside the queue" + (f" · {cores:.1f} cores" if cores >= 0.05 else "")
+                                                                          + "".join(f" · {x}" for x in names), C_DIM))   # the names may be cut off, not the cores
     # running first, then waiting (newest first in each), then the latest finished ones up to 8 rows
     act = sorted(active, key=lambda j: (j["status"] == "queued", -j.get("created", 0)))
     seen = {id(j) for j in act}
@@ -5243,7 +5363,7 @@ def top_lines(cfg: Dict[str, Any], lu: "LocalUsage", interval: int, width: int =
                     + f"  {fmt_tok(tokens_of(j.get('usage') or {})):>7} tok  " + c((j.get("tags") and ",".join(j["tags"])) or "", C_DIM))
         if j.get("status") == "queued" and j.get("wait"):
             rows.append(c(f"    waits for room: {j['wait']}", C_WARN))
-    L.extend(box("WORK", rows, width, "scaleout jobs and heavy commands run in sessions"))
+    L.extend(box("WORK", rows, width, "scaleout jobs and heavy commands run in sessions" + (" · ◆ = CI runner jobs" if ci_rows else "")))
     # tokens of every machine, and the days as grass
     L.extend(box("CLAUDE TOKENS", tokens_lines(cfg, lu, weeks=max(8, min(26, (width - 10) // 2))), width, "every session on each machine"))
     # what Claude is doing right now

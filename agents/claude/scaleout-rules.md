@@ -13,6 +13,7 @@ has room. `scaleout status` / `scaleout top` show the machines (name, role, OS);
 - Full test suites, coverage runs, E2E (Maestro, Playwright, iOS Simulator, Android emulator).
 - Long research, large refactors, or anything that will run for many minutes.
 - Send these even when this machine has room: the pool has several machines, and work done here runs one at a time.
+- While CI runs here (`ciN` in `scaleout top`): tests too, even one file.
 
 ## Fire, keep working, collect (do not wait in line)
 Do not run heavy items one after another, waiting on each. Hand them off and carry on:
@@ -40,7 +41,7 @@ corrections, small steps. Handing off costs a little (the receiving agent loads 
 - Tags:
   - `ios-device` / `android-device`: a phone is plugged into the node.
   - `emulator`: a node with room for an Android emulator.
-  - `mac` / `linux` / `windows`: the node's OS. `scaleout status` and `scaleout top` show each machine's OS (`macOS arm64`, `Linux x64`, `Windows x64`).
+  - `mac` / `linux` / `windows`: the node's OS (`macOS arm64`, `Linux x64`, `Windows x64` in `scaleout status` and `top`).
   - `xcode`: a Mac with Xcode.
 - Pick the OS by the work, and say it with a tag so the job waits for the right machine:
   - iOS and macOS work (`xcodebuild`, iOS Simulator, `pod install`, anything that writes `Podfile.lock` or the Xcode project) → `--tags mac` (or `xcode`).
@@ -69,5 +70,5 @@ corrections, small steps. Handing off costs a little (the receiving agent loads 
 - The daemon shuts down any simulator or emulator, here and on nodes, after 20 minutes with no test running.
 
 ## When a command is blocked here
-If a hook says this machine is short on memory or overloaded, do not retry locally. Send the command to a node as above.
+If a hook says this machine is short on memory, overloaded or busy, do not retry locally. Send the command to a node as above.
 Prefix `SCALEOUT_LOCAL=1` only when the work must use this machine, for example a device attached here.

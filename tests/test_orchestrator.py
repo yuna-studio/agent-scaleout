@@ -22,6 +22,10 @@ TMP = Path(tempfile.mkdtemp(prefix="scaleout-test-"))
 os.environ["SCALEOUT_CONF"] = str(TMP / "conf")
 os.environ["SCALEOUT_STATE"] = str(TMP / "state")
 os.environ["SCALEOUT_KEY"] = str(TMP / "key")
+# CI jobs and build daemons really running on this machine must not decide these tests (nor be stopped by them): the scripts
+# look for these names instead of Runner.Worker and GradleDaemon|KotlinCompileDaemon
+os.environ["SCALEOUT_CI_PROC"] = "ScaleoutFakeCI"
+os.environ["SCALEOUT_DAEMON_RE"] = "ScaleoutFakeDaemon"
 spec = importlib.util.spec_from_file_location("scaleout", ROOT / "orchestrator" / "scaleout.py")
 so = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(so)  # type: ignore[union-attr]
@@ -77,6 +81,28 @@ def fake_ctl(self, verb, *args, input=None, timeout=60):
 
 so.Node.ctl = fake_ctl
 so.Node.route = lambda self, fresh=False: None if self.name in OFFLINE else "local"
+
+
+def fake_ci(runner: str = "fake-runner", bin_dir: str = "bin"):
+    """A process that looks like a CI runner's job: <runner>/<bin>/<its name>, as a GitHub Actions runner starts one
+    Runner.Worker per job. A link to sleep: the process takes the link's name (a copy of a system program is killed on macOS)."""
+    d = TMP / "ci" / runner / bin_dir
+    d.mkdir(parents=True, exist_ok=True)
+    exe = d / os.environ["SCALEOUT_CI_PROC"]
+    if not exe.exists():
+        os.symlink(shutil.which("sleep"), exe)
+    p = subprocess.Popen([str(exe), "300"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(0.4)
+    if p.poll() is not None:
+        raise unittest.SkipTest("this machine's sleep does not run under another name")
+    return p
+
+
+def stop(*procs):
+    for p in procs:
+        p.kill()
+        p.wait()
+    time.sleep(0.2)
 
 
 def settle(seconds=8):
@@ -734,9 +760,10 @@ class E2E(unittest.TestCase):
         old = time.time() - 4000
         os.utime(proj / "s2.jsonl", (old, old))                      # idle an hour, no subagents: not listed
         sub = proj / "s1" / "subagents"
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3600))   # usage is kept for 7 days
         for aid, finished, age in (("a1", False, 0), ("a2", True, 0), ("a3", False, 1200)):
             (sub / f"agent-{aid}.meta.json").write_text(json.dumps({"agentType": "general-purpose", "description": f"job {aid}", "finished": finished}))
-            (sub / f"agent-{aid}.jsonl").write_text('{"message":{"id":"m-' + aid + '","usage":{"input_tokens":5,"output_tokens":7}},"timestamp":"2026-11-16T08:00:00Z"}\n')
+            (sub / f"agent-{aid}.jsonl").write_text('{"message":{"id":"m-' + aid + '","usage":{"input_tokens":5,"output_tokens":7}},"timestamp":"' + stamp + '"}\n')
             if age:
                 os.utime(sub / f"agent-{aid}.jsonl", (time.time() - age, time.time() - age))
         saved = so.HOME
@@ -1673,6 +1700,431 @@ class DispatchFailure(unittest.TestCase):
         self.assertEqual(job["wait"], "n1: could not send the repository: shallow update not allowed")
         self.assertNotIn("dispatch_error", job)
         self.assertTrue(saved)
+
+class OutsideTheQueue(unittest.TestCase):
+    """CI runner jobs on a machine: seen by scaleout, never stopped by it, and a reason to send tests to the pool."""
+
+    @staticmethod
+    def home(name: str) -> Path:
+        """A node's home with its scripts, and stand-ins for xcrun, adb and osascript that answer from files and write down
+        what they were asked to stop (never this machine's real simulators)."""
+        h = TMP / name
+        b = h / ".scaleout"
+        for d in ("bin", "jobs", "work", "repos", "queue"):
+            (b / d).mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / "node/unix/ctl.sh", b / "bin/ctl")
+        (b / "bin/ctl").chmod(0o755)
+        (b / "node.conf").write_text("RUNNER=manual\nDEVICE_SCAN=off\n")
+        (h / ".local/bin").mkdir(parents=True, exist_ok=True)
+        stubs = {"xcrun": 'if [ "$2" = list ]; then cat "$HOME/sims" 2>/dev/null; else echo "xcrun $*" >> "$HOME/calls"; fi\n',
+                 "adb": 'if [ "$1" = devices ]; then cat "$HOME/emus" 2>/dev/null; else echo "adb $*" >> "$HOME/calls"; fi\n',
+                 "osascript": 'echo "osascript $*" >> "$HOME/calls"\n'}
+        for tool, body in stubs.items():
+            (h / ".local/bin" / tool).write_text("#!/bin/bash\n" + body)
+            (h / ".local/bin" / tool).chmod(0o755)
+        (h / "sims").write_text("    iPhone A (AAAAAAAA-0000-0000-0000-000000000001) (Booted)\n")
+        (h / "emus").write_text("List of devices attached\nemulator-5554\tdevice\n")
+        return h
+
+    @staticmethod
+    def env(h: Path) -> dict:
+        keep = {k: v for k, v in os.environ.items() if k not in ("SCALEOUT_NODE_HOME", "SCALEOUT_JOB_ID", "SCALEOUT_ARTIFACTS", "DERIVED_DATA")}
+        return dict(keep, HOME=str(h), PATH=f"{h}/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+
+    def test_ci_jobs_are_measured(self):
+        """`ctl metrics` counts the CI jobs running on the machine by their process, names their runners from the path and
+        adds up the CPU of everything under them. A node that reports nothing reads as none."""
+        h = self.home("ci-node")
+        ctl = lambda *a, **k: subprocess.run(["bash", str(h / ".scaleout/bin/ctl"), *a], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                             env=k.get("env") or self.env(h), timeout=60).stdout.decode()
+        self.assertEqual(json.loads(ctl("ci")), {"jobs": 0, "cpu": 0, "runners": []})
+        self.assertEqual(json.loads(ctl("metrics"))["ci"]["jobs"], 0)
+        a, b = fake_ci("mac-runner-1", "bin.2.338.2"), fake_ci("linux-runner-2")
+        try:
+            ci = json.loads(ctl("metrics"))["ci"]
+            self.assertEqual((ci["jobs"], sorted(ci["runners"])), (2, ["linux-runner-2", "mac-runner-1"]))
+            self.assertGreaterEqual(ci["cpu"], 0)
+            self.assertEqual(so.ci_of({"ci": ci})[0], 2)
+            # the CPU of a job is its worker's and everything under it: a stand-in ps gives the table
+            (h / ".local/bin/ps").write_text('#!/bin/bash\ncase " $* " in *" -A "*) cat "$HOME/ps-table" ;; *) exec /bin/ps "$@" ;; esac\n')
+            (h / ".local/bin/ps").chmod(0o755)
+            (h / "ps-table").write_text(f"{a.pid} 1 10.0\n7000001 {a.pid} 150.5\n7000002 7000001 99.5\n7000003 1 500.0\n{b.pid} 1 0.0\n1 0 3.0\n")
+            self.assertEqual(json.loads(ctl("ci"))["cpu"], 260)
+            (h / ".local/bin/ps").unlink()
+        finally:
+            stop(a, b)
+        self.assertEqual(json.loads(ctl("ci"))["jobs"], 0)
+        # what the orchestrator reads from it
+        self.assertEqual(so.ci_of({"ci": {"jobs": 2, "cpu": 310, "runners": ["a", "b"]}}), (2, 3.1, ["a", "b"]))
+        self.assertEqual(so.ci_text({"ci": {"jobs": 1, "cpu": 283, "runners": ["mac-runner-1"]}}), "1 CI job (mac-runner-1, 2.8 cores)")
+        self.assertEqual(so.ci_text({"ci": {"jobs": 2}}), "2 CI jobs")
+        for none in ({}, {"ci": None}, {"ci": "x"}, {"ci": {}}, {"ci": {"jobs": "x"}}, {"ci": {"jobs": 0, "runners": ["a"]}}):   # an older node, a Windows node
+            self.assertEqual(so.ci_of(none)[0], 0)
+            self.assertEqual(so.ci_text(none), "")
+
+    def test_top_status_and_waits_show_ci(self):
+        """`scaleout top` and `status` show the CI jobs on a machine apart from the queue's jobs; with none they look as before.
+        A job that waits for a machine whose load is its CI runner's says so."""
+        import contextlib, io
+        cfg = so.load_cfg()
+        cfg["nodes"] = {"orchestrator": {"local": True, "label": "Mini", "os": "Darwin", "max_jobs": 2}, "pc": {"label": "PC", "os": "Linux", "max_jobs": 8}}
+        base = {"online": True, "ts": so.now(), "mem_free_pct": 60, "mem_total_gb": 16, "disk_free_gb": 100, "load": 43.0, "cpus": 8,
+                "running": 0, "queued": 0, "runner": True, "agents": ["claude"], "os": "Darwin"}
+        lu = type("U", (), {"window": lambda self, s: {"in": 0, "out": 0, "cache_read": 0, "cache_write": 0, "msgs": 0}})()
+
+        def top(mini, pc):   # the MACHINES, EFFICIENCY and WORK panels (the others show this machine's own sessions)
+            so.write_json(so.node_state_path("orchestrator"), dict(base, **mini))
+            so.write_json(so.node_state_path("pc"), dict(base, load=1.0, cpus=16, os="Linux", **pc))
+            out, on = [], False
+            for line in so.top_lines(cfg, lu, 5, 110):
+                if line.startswith("╭─ "):
+                    on = line.split()[1] in ("MACHINES", "EFFICIENCY", "WORK")
+                if on:
+                    out.append(line)
+            return "\n".join(out)
+
+        t_now, real_now = so.now(), so.now
+        so.now = lambda: t_now   # "3m ago" must not tick over between two screens
+        self.addCleanup(lambda: setattr(so, "now", real_now))
+        plain = top({}, {})
+        for word in ("ci1", "GitHub Actions", "CI jobs", "CI runner"):
+            self.assertNotIn(word, plain)
+        self.assertEqual(top({"ci": {"jobs": 0, "cpu": 0, "runners": []}}, {"ci": {"jobs": 0}}), plain, "no CI job: the same screen as before")
+        busy = top({"ci": {"jobs": 1, "cpu": 283, "runners": ["mac-runner-1"]}}, {"ci": {"jobs": 3, "cpu": 90, "runners": ["a", "b", "c"]}})
+        row = [x for x in busy.splitlines() if "Mini" in x and "orchestrator" in x][0]
+        self.assertIn("ok ci1", row)
+        self.assertEqual(so.vlen(row), so.vlen([x for x in plain.splitlines() if "Mini" in x and "orchestrator" in x][0]), "the row keeps its width")
+        work = [x for x in busy.splitlines() if "GitHub Actions" in x]
+        self.assertEqual(len(work), 2, "one line per machine")
+        self.assertIn("1 CI job outside the queue · 2.8 cores · mac-runner-1", work[0])
+        self.assertIn("Mini", work[0])
+        self.assertIn("3 CI jobs outside the queue", work[1])
+        self.assertIn("CI jobs 4", busy)
+        self.assertTrue(all(so.vlen(x) <= 110 for x in busy.splitlines()), "nothing wider than the screen")
+        stale = top({"ci": {"jobs": 1}, "ts": so.now() - 600}, {})
+        self.assertNotIn("GitHub Actions", stale, "what an old measurement said is not shown as running now")
+        # status: a ci column and a line below the queue, only while some machine runs CI jobs
+        keep = so.refresh_metrics, so.load_cfg
+
+        def status(mini):
+            so.refresh_metrics = lambda cfg, names=None, max_age=None: {"orchestrator": dict(base, **mini), "pc": dict(base, load=1.0, cpus=16, os="Linux")}
+            so.load_cfg = lambda: cfg
+            buf = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(buf):
+                    so.cmd_status(argparse.Namespace(names=[]))
+            finally:
+                so.refresh_metrics, so.load_cfg = keep
+            return buf.getvalue()
+
+        quiet, loud = status({}), status({"ci": {"jobs": 2, "cpu": 310, "runners": ["mac-runner-1", "mac-runner-2"]}})
+        self.assertNotIn("outside the queue", quiet)
+        self.assertEqual(status({"ci": {"jobs": 0}}), quiet)
+        self.assertIn("outside the queue: Mini 2 CI jobs (mac-runner-1, mac-runner-2, 3.1 cores)", loud)
+        head, mini_row, pc_row = loud.splitlines()[1:4]
+        self.assertIn("jobs  ci  devices", head)
+        self.assertRegex(mini_row, r"0\+0   2  ")
+        self.assertRegex(pc_row, r"0\+0   -  ")
+        self.assertEqual(len(loud.splitlines()[1]) - len(quiet.splitlines()[1]), 4)
+        # why a job waits: the load is the CI runner's
+        cfg["defaults"]["max_load_per_cpu"] = 2
+        m = {"orchestrator": dict(base, ci={"jobs": 1, "cpu": 283, "runners": ["mac-runner-1"]})}
+        why = {}
+        self.assertIsNone(so.pick_node(cfg, {"tags": [], "agent": "default", "id": "w1", "want_node": "orchestrator"}, m, {}, {}, {}, {}, why))
+        self.assertEqual(why["orchestrator"], "load 43.0 > 16, 1 CI job (mac-runner-1, 2.8 cores) running there")
+        self.assertEqual(so.wait_reasons("orchestrator: " + why["orchestrator"]), ["CI jobs", "cpu load"])
+        m["orchestrator"].pop("ci")
+        self.assertIsNone(so.pick_node(cfg, {"tags": [], "agent": "default", "id": "w2", "want_node": "orchestrator"}, m, {}, {}, {}, {}, why))
+        self.assertEqual(why["orchestrator"], "load 43.0 > 16")
+        for n in ("orchestrator", "pc"):
+            so.node_state_path(n).unlink()
+
+    def test_insights_adds_up_work_outside_the_queue(self):
+        """The 5-minute samples carry the CI jobs of each machine; insights adds them up with the heavy commands sessions ran here."""
+        import contextlib, io
+        keep = so.HISTORY, so.DIRECT_DIR, so.load_cfg, so.JOB_LOG
+        d = TMP / "outside"
+        (d / "direct").mkdir(parents=True, exist_ok=True)
+        so.HISTORY, so.DIRECT_DIR, so.JOB_LOG = d / "history.jsonl", d / "direct", d / "jobs.jsonl"
+        cfg = so.load_cfg()
+        cfg["nodes"] = {"pc": {"label": "PC", "os": "Linux", "max_jobs": 8}}   # the orchestrator is not a node here
+        so.load_cfg = lambda: cfg
+        st = {"online": True, "ts": so.now(), "mem_free_pct": 60, "mem_total_gb": 32, "disk_free_gb": 100, "load": 3.0, "cpus": 16, "running": 0}
+        job = fake_ci("mac-runner-1")
+        try:
+            so.sample_history({"pc": dict(st, ci={"jobs": 3, "cpu": 290, "runners": ["a", "b", "c"]})}, cfg)
+            row = so.read_jsonl(so.HISTORY)[-1]
+            self.assertEqual((row["nodes"]["pc"]["ci"], row["nodes"]["pc"]["ci_cores"]), (3, 2.9))
+            self.assertEqual(row["orch"]["ci"], 1, "an orchestrator that is not a node counts its own")
+        finally:
+            stop(job)
+        try:
+            t = so.now()
+            with open(so.HISTORY, "a") as f:
+                for k in range(1, 12):   # 11 more samples: CI ran on the PC in 5 of them (6 with the first), never here again
+                    x = dict(st, strain=0.2, neck="cpu", gates={}, cap=8, busy=0, **({"ci": 2, "ci_cores": 4.0} if k <= 5 else {}))
+                    f.write(json.dumps({"t": t - k * 300, "orch": {"load": 2.0, "cpus": 8}, "nodes": {"pc": x}, "waiting": 0, "reasons": {}}) + "\n")
+            for i, (cmd, busy) in enumerate((("flutter" + " test test/a_test.dart", "1 CI job(s) running here, load 43 on 8 cores"),
+                                             ("flutter" + " test test/b_test.dart", "1 CI job(s) running here, load 40 on 8 cores"),
+                                             ("xcodebuild" + " -workspace A archive", "load 30 on 8 cores"), ("npm" + " run build", ""))):
+                so.write_json(so.DIRECT_DIR / f"toolu_o{i}.json", {"id": f"toolu_o{i}", "session": "s", "cwd": "/p", "cmd": cmd, "what": cmd, "started": t - 100,
+                                                                    "finished": t - 100 + 20 * (i + 1), "status": "done", **({"busy": busy} if busy else {})})
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                so.cmd_insights(argparse.Namespace(days=7, json=False))
+            out = buf.getvalue()
+            self.assertIn("OUTSIDE THE QUEUE", out)
+            self.assertIn("PC about 30m00s (50% of its samples, up to 3 at once, 3.8 cores)", out)
+            self.assertIn(f"{so.label_of(cfg, so.LOCAL)} about 5m00s (8% of its samples, up to 1 at once", out)
+            self.assertIn("heavy commands sessions ran on this machine: 4, 3m20s in all, longest 1m20s, 3 while it was busy (CI job or full load)", out)
+            self.assertIn("flutter test 2 · xcodebuild 1 · npm run 1", out)
+            self.assertIn("PC ran CI jobs in 50% of the samples", out)
+            self.assertIn("3 heavy command(s) ran in sessions on this machine while it was busy", out)
+            # nothing outside the queue: one line saying so
+            so.HISTORY.write_text(json.dumps({"t": t, "orch": {"load": 1.0, "cpus": 8}, "nodes": {"pc": dict(st, strain=0.1, neck="cpu")}}) + "\n")
+            shutil.rmtree(so.DIRECT_DIR)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                so.cmd_insights(argparse.Namespace(days=7, json=False))
+            self.assertIn("OUTSIDE THE QUEUE  no CI runner job in the samples", buf.getvalue())
+        finally:
+            so.HISTORY, so.DIRECT_DIR, so.load_cfg, so.JOB_LOG = keep
+        self.assertEqual(so.direct_kind("dart test/a_test.dart"), "dart test")
+        self.assertEqual(so.direct_kind("emulator -avd Pixel"), "emulator")
+        self.assertEqual(so.direct_kind(""), "-")
+
+    def hook(self, cmd, conf="", ci=False, nodes=None, env=None, raw=None):
+        """Run the offload hook on one command: this machine's load decided by hook.conf (MAX_LOAD_PER_CPU 100000 = never
+        overloaded, 0 = always), a CI job by a stand-in process, the pool by node state files."""
+        root = TMP / "busy"
+        home, state, conf_dir = root / "home", root / "state", root / "conf"
+        (home / ".config/scaleout").mkdir(parents=True, exist_ok=True)
+        (home / ".config/scaleout/hook.conf").write_text("MAX_LOAD_PER_CPU=100000\n" + conf)
+        shutil.rmtree(state / "nodes", ignore_errors=True)
+        ok = {"online": True, "ts": so.now(), "mem_free_pct": 80, "disk_free_gb": 50, "runner": True, "load": 0.5, "cpus": 8, "running": 0}
+        for name, st in ({"n9": {}} if nodes is None else nodes).items():
+            so.write_json(state / "nodes" / f"{name}.json", dict(ok, **st))
+        so.write_json(state / "nodes" / "orchestrator.json", ok)   # this machine itself is never "a node with room"
+        so.write_json(conf_dir / "config.json", {"nodes": {"n9": {"label": "Pool Node"}, "orchestrator": {"local": True}}, "defaults": {"max_load_per_cpu": 2}})
+        e = {k: v for k, v in os.environ.items() if k not in ("SCALEOUT_JOB_ID", "SCALEOUT_ARTIFACTS")}
+        e.update({"HOME": str(home), "SCALEOUT_STATE": str(state), "SCALEOUT_CONF": str(conf_dir)}, **(env or {}))
+        job = getattr(self, "_job", None)
+        if ci and not job:
+            self._job = fake_ci()
+            self.addCleanup(lambda: self._job and stop(self._job))
+        elif job and not ci:
+            stop(job)
+            self._job = None
+        self._n = getattr(self, "_n", 0) + 1
+        data = raw if raw is not None else json.dumps({"session_id": "s", "cwd": "/p", "tool_use_id": f"toolu_b{self._n}", "tool_input": {"command": cmd}}).encode()
+        t0 = time.time()
+        r = subprocess.run(["bash", str(ROOT / "agents/claude/offload-hook.sh")], input=data, env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+        self.assertLess(time.time() - t0, 10, "the hook's own time limit")
+        self.assertIn(r.returncode, (0, 2), r.stderr)
+        return r.returncode, r.stderr.decode()
+
+    LIGHT = ["ls -la", "git status", "git commit -m 'run pytest and go test before the release'", "grep -rn pytest .", "cat jest.config.js",
+             "dart analyze test", "flutter analyze test/a_test.dart", "dart format lib test", "sed -n 1,5p tests/test_a.py", "npm install --save-dev jest vitest",
+             "pip install pytest", "which pytest", 'echo "pytest tests -q"', "cat > notes.md <<'EOF'\npytest tests -q\ngo test ./...\nEOF",
+             "python3 tests/test_orchestrator.py", "go vet ./...", "dotnet build", "npm run lint -- test", "rg 'go test' docs", "pytest --version",
+             "vim vitest.config.ts", "python3 -m pip install -U pytest", "yarn add jest", "cd web && ls test", 'pytest "tests', "git log --grep 'bun test'"]
+    TESTS = ["pytest tests/test_a.py -q", "cd web && npx vitest run a.test.ts", "FOO=1 timeout 600 python3 -m pytest -q", "go test ./pkg/...",
+             "dotnet test Game.Tests", "yarn jest a.test.js", "bun test", "~/fvm/versions/3.35.6/bin/dart  test test/a_test.dart", "cd api; uv run pytest -x",
+             "pnpm exec vitest run", "(cd web && jest a.test.js) 2>&1 | tail -5", "npx --yes vitest@1.6 run a.test.ts", "flutter --no-pub test test/a_test.dart",
+             "sed -i '' 's/a/b/' x.py\npytest x.py"]
+
+    def test_hook_sends_tests_to_the_pool_while_this_machine_is_busy(self):
+        """A quick test stays here while this machine has room, as before. While a CI job runs here, or its load is full, it is
+        refused with a short message, if a node has room. Reading, editing, git and analysis are never refused."""
+        for cmd in self.LIGHT + self.TESTS:   # this machine has room: nothing changes
+            self.assertEqual(self.hook(cmd)[0], 0, cmd)
+        heavy = "cd app && " + "flutter" + " test test/a_test.dart"
+        rc, msg = self.hook(heavy)
+        self.assertEqual(rc, 2)
+        self.assertIn("heavy work runs in the pool", msg)
+        self.assertIn("free now: Pool Node", msg)
+        # a CI job runs here
+        for cmd in self.LIGHT:
+            self.assertEqual(self.hook(cmd, ci=True)[0], 0, cmd)
+        for cmd in self.TESTS:
+            rc, msg = self.hook(cmd, ci=True)
+            self.assertEqual(rc, 2, cmd)
+            for word in ("this machine is busy now (1 CI job(s) running here, load ", "tests go to the pool too (free now: Pool Node)",
+                         '| scaleout run --repo <git repo> [--subdir <path>] --check', "SCALEOUT_LOCAL=1"):
+                self.assertIn(word, msg, cmd)
+            self.assertLessEqual(len(msg.strip().splitlines()), 3, "a short message")
+        rc, msg = self.hook(heavy, ci=True)
+        self.assertEqual(rc, 2)
+        self.assertIn("this machine is busy now (1 CI job(s) running here", msg)
+        self.assertIn("scaleout submit", msg)
+        # this machine's load is full
+        rc, msg = self.hook(self.TESTS[0], conf="MAX_LOAD_PER_CPU=0\n")
+        self.assertEqual(rc, 2)
+        self.assertRegex(msg, r"this machine is busy now \(load \d+ on \d+ cores\)")
+        self.assertNotIn("CI job", msg)
+        self.assertEqual(self.hook("git status", conf="MAX_LOAD_PER_CPU=0\n")[0], 0)
+        self.assertEqual(self.hook(self.TESTS[0], conf="MAX_LOAD_PER_CPU=1.5\n")[0] in (0, 2), True, "a fraction is a number here")
+        # ways out, and settings
+        self.assertEqual(self.hook("SCALEOUT_LOCAL=1 " + self.TESTS[0], ci=True)[0], 0, "must run here: a device attached")
+        self.assertEqual(self.hook(self.TESTS[0], ci=True, env={"SCALEOUT_JOB_ID": "j1"})[0], 0, "already a scaleout job")
+        self.assertEqual(self.hook(self.TESTS[0], ci=True, conf="BUSY_TESTS=off\n")[0], 0)
+        self.assertEqual(self.hook(self.TESTS[0], ci=True, conf="OFFLOAD=off\n")[0], 0)
+        self.assertEqual(self.hook(heavy, ci=True, conf="BUSY_TESTS=off\n")[0], 2, "heavy work goes as before")
+        # sent only while a node has room
+        self.assertEqual(self.hook(self.TESTS[0], ci=True, nodes={})[0], 0, "no node")
+        self.assertEqual(self.hook(self.TESTS[0], ci=True, nodes={"n9": {"ts": so.now() - 600}})[0], 0, "not seen for 10 minutes")
+        self.assertEqual(self.hook(self.TESTS[0], ci=True, nodes={"n9": {"online": False}})[0], 0)
+        self.assertEqual(self.hook(self.TESTS[0], ci=True, nodes={"n9": {"mem_free_pct": 5}})[0], 0)
+        self.assertEqual(self.hook(self.TESTS[0], ci=True, nodes={"n9": {"load": 40}})[0], 0, "a node over its load limit would only queue it")
+        self.assertEqual(self.hook(heavy, ci=True, nodes={"n9": {"load": 40}})[0], 2, "heavy work waits for it, as before")
+        # OFFLOAD=pressure: a CI job running here is pressure too
+        self.assertEqual(self.hook(heavy, conf="OFFLOAD=pressure\nMIN_FREE=0\n")[0], 0)
+        rc, msg = self.hook(heavy, ci=True, conf="OFFLOAD=pressure\nMIN_FREE=0\n")
+        self.assertEqual(rc, 2)
+        self.assertIn("1 CI job(s) running here", msg)
+        rc, msg = self.hook(heavy, conf="OFFLOAD=pressure\nMIN_FREE=0\nMAX_LOAD_PER_CPU=0\n")
+        self.assertIn("this machine is overloaded (load ", msg)
+        # whatever comes in, an error never refuses a command
+        for raw in (b"", b"not json", b'{"tool_input": {}}', b'{"tool_input": {"command": 5}}', json.dumps({"tool_input": {"command": "pytest 'a"}}).encode()):
+            self.assertEqual(self.hook("", ci=True, raw=raw)[0], 0, raw)
+        self.assertIn("free now: n9", self.hook(self.TESTS[0], ci=True, env={"SCALEOUT_CONF": "/nonexistent"})[1], "no config: the node's id")
+        # a heavy command let through while this machine was busy is remembered as such (insights counts them)
+        self.assertEqual(self.hook("SCALEOUT_LOCAL=1 " + heavy, ci=True)[0], 0)
+        rec = so.read_json(TMP / "busy/state/direct" / f"toolu_b{self._n}.json", {})
+        self.assertIn("1 CI job(s) running here", rec.get("busy", ""))
+        self.assertEqual(self.hook("SCALEOUT_LOCAL=1 " + heavy)[0], 0)
+        self.assertNotIn("busy", so.read_json(TMP / "busy/state/direct" / f"toolu_b{self._n}.json", {"busy": 1}))
+
+    def test_cleanup_keeps_xcode_caches_while_a_ci_job_runs(self):
+        """A CI job building for iOS keeps its build in DerivedData: the node's cleanup leaves it alone while one runs (the other
+        caches go as before) and says so; it goes at the next cleanup."""
+        h = self.home("ci-cleanup")
+        dd, pip = h / "Library/Developer/Xcode/DerivedData", h / ".cache/pip"
+        (dd / "Runner-abc/Build").mkdir(parents=True)
+        pip.mkdir(parents=True)
+        c = lambda *a: subprocess.run([str(h / ".scaleout/bin/ctl"), *a], env=self.env(h), check=True, stdout=subprocess.PIPE, timeout=120).stdout.decode().strip()
+        job = fake_ci()
+        try:
+            out = c("cleanup", "", "0")
+        finally:
+            stop(job)
+        self.assertIn("kept Xcode build caches (DerivedData): 1 CI job(s) running here", out.splitlines()[0])
+        self.assertRegex(out.splitlines()[-1], r"^disk_free_gb \d+ -> \d+, work trees dropped 0$")
+        self.assertTrue((dd / "Runner-abc/Build").is_dir())
+        self.assertFalse(pip.exists(), "the other caches go as before")
+        out = c("cleanup", "", "0")
+        self.assertNotIn("kept", out)
+        self.assertFalse(dd.exists())
+
+    def test_idle_stops_only_what_jobs_started(self):
+        """When a node goes idle its runner stops the simulators, emulators and build daemons its jobs started. Not the ones a
+        CI runner on the same machine started: nothing at all while a CI job runs, and never a daemon that does not carry a
+        scaleout job's id (one started by CI, by a person, or whose environment cannot be read)."""
+        h = self.home("ci-release")
+        b = h / ".scaleout"
+        text = (ROOT / "node/unix/runner.sh").read_text()
+        block = text[text.index("# ── simulators / emulators / build daemons"):text.index("agent_cmd() {")]
+        (b / "release.sh").write_text('set -u\nB="$HOME/.scaleout"\n' + block + '\n"$@"\n')
+        env = self.env(h)
+        sh = lambda *a, **k: subprocess.run(["bash", str(b / "release.sh"), *a], env=dict(env, **k), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+        calls = lambda: (h / "calls").read_text() if (h / "calls").exists() else ""
+        runner_dir = "/home/ci/.scaleout/gh-runners/android-runner-1/_work"
+
+        def daemon(**marks):   # a program whose environment can be read (python: not a system program on macOS), named like a build daemon
+            p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)", "ScaleoutFakeDaemon"],
+                                 env=dict({"PATH": "/usr/bin:/bin", "HOME": str(h)}, **marks), cwd=str(h))
+            return p
+        before = daemon(SCALEOUT_JOB_ID="j-earlier")                              # ran before the node got busy
+        procs = [before]
+        try:
+            time.sleep(0.5)
+            sh("baseline")
+            self.assertIn(f"pid {before.pid}", (b / "devices.baseline").read_text())
+            self.assertIn("sim AAAAAAAA-0000-0000-0000-000000000001", (b / "devices.baseline").read_text())
+            ours = daemon(SCALEOUT_JOB_ID="j20261130-131335-cbe1", SCALEOUT_ARTIFACTS="/x/artifacts")
+            by_ci = daemon(GITHUB_ACTIONS="true", RUNNER_WORKSPACE=runner_dir + "/app", GRADLE_USER_HOME=runner_dir + "/_temp/gradle-home")
+            both = daemon(SCALEOUT_JOB_ID="j1", GITHUB_ACTIONS="true")              # a scaleout job id, and CI's mark: left alone
+            in_runner = daemon(SCALEOUT_JOB_ID="j1", GRADLE_USER_HOME=runner_dir + "/_temp/gradle-home")
+            person = daemon()                                                       # no mark at all: somebody's own build
+            procs += [ours, by_ci, both, in_runner, person]
+            (h / "sims").write_text((h / "sims").read_text() + "    iPhone B (BBBBBBBB-0000-0000-0000-000000000002) (Booted)\n")
+            (h / "emus").write_text((h / "emus").read_text() + "emulator-5556\tdevice\n")
+            time.sleep(0.5)
+            self.assertEqual([sh("ours", str(p.pid)).returncode for p in (ours, by_ci, both, in_runner, person)], [0, 1, 1, 1, 1])
+            self.assertEqual(sh("ours", "99999999").returncode, 1, "a process that cannot be read is not ours")
+            # a CI job runs on this machine: nothing is stopped, and the baseline stays for the next look
+            job = fake_ci("android-runner-1")
+            try:
+                sh("release")
+            finally:
+                stop(job)
+            self.assertEqual(calls(), "")
+            self.assertTrue(all(p.poll() is None for p in procs))
+            self.assertTrue((b / "devices.baseline").exists())
+            # KEEP_DEVICES=1 still means: stop nothing, ever
+            keep_base = (b / "devices.baseline").read_text()
+            sh("release", KEEP_DEVICES="1")
+            self.assertEqual(calls(), "")
+            (b / "devices.baseline").write_text(keep_base)
+            # no CI job any more: what the jobs started goes, and only that
+            sh("release")
+            self.assertIsNotNone(ours.wait(10), "the daemon a scaleout job started is stopped")
+            time.sleep(0.3)
+            self.assertEqual([p.poll() for p in (before, by_ci, both, in_runner, person)], [None] * 5)
+            stopped = calls()
+            self.assertIn("xcrun simctl shutdown BBBBBBBB-0000-0000-0000-000000000002", stopped)
+            self.assertIn("adb -s emulator-5556 emu kill", stopped)
+            self.assertNotIn("AAAAAAAA", stopped)
+            self.assertNotIn("emulator-5554", stopped)
+            self.assertNotIn("osascript", stopped, "a simulator is still booted: the Simulator app stays")
+            self.assertFalse((b / "devices.baseline").exists())
+            self.assertIn("idle: stopped 3 simulator/emulator/daemon(s) started by jobs", (b / "runner.log").read_text())
+        finally:
+            stop(*procs)
+
+    def test_idle_reaper_passes_over_a_machine_running_ci(self):
+        """Simulators with no test running for reap_idle_min are shut down, on nodes and here. Not while a CI job runs on
+        that machine: a simulator it booted and uses between its steps looks idle."""
+        h = self.home("ci-reap")
+        ctl = lambda *a: subprocess.run(["bash", str(h / ".scaleout/bin/ctl"), *a], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env(h), timeout=60).stdout.decode().strip()
+        marker = h / ".scaleout/reap.active"
+        marker.write_text("")
+        old = time.time() - 3600
+        os.utime(marker, (old, old))
+        job = fake_ci()
+        try:
+            self.assertEqual(ctl("reap", "20"), "in use (CI job running)")
+        finally:
+            stop(job)
+        self.assertFalse((h / "calls").exists(), "nothing was stopped")
+        self.assertGreater(marker.stat().st_mtime, old + 3000, "the idle clock starts again after the CI job")
+        # the orchestrator's own machine
+        keep = so.run, so.shutil.which, so._REAP["t"]
+        asked, ci_on = [], [True]
+
+        def fake_run(cmd, input=None, timeout=None, check=False):
+            asked.append(cmd)
+            out = b""
+            if cmd[:3] == ["xcrun", "simctl", "list"]:
+                out = b"    iPhone A (AAAAAAAA-0000-0000-0000-000000000001) (Booted)\n"
+            rc = 1 if cmd[0] == "pgrep" and not (cmd[1:] == ["-x", so.CI_PROC] and ci_on[0]) else 0
+            return subprocess.CompletedProcess(cmd, rc, out, b"")
+        so.run, so.shutil.which = fake_run, (lambda x: "/usr/bin/" + x if x == "xcrun" else None)
+        mark = so.STATE_DIR / "reap.active"
+        mark.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            for on, stops in ((True, 0), (False, 1)):
+                ci_on[0], so._REAP["t"] = on, 0.0
+                mark.write_text("")
+                os.utime(mark, (old, old))
+                del asked[:]
+                note = so.local_reap(20)
+                self.assertEqual(sum(1 for x in asked if x[:3] == ["xcrun", "simctl", "shutdown"]), stops)
+                self.assertEqual(bool(note), not on)
+        finally:
+            so.run, so.shutil.which, so._REAP["t"] = keep
+            mark.unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
     try:
