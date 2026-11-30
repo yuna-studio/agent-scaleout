@@ -54,6 +54,9 @@ scaleout exec build-01 -- df -h                    # 노드에서 아무 명령
 - **노드 메모리 지킴:** 노드 남은 메모리가 12% 아래면 노드가 일을 시작하지 않고 쥐고 있어요. 10분 넘게 못 시작하면 오케스트레이터가 다른 노드로 옮겨요. 한 대에 에이전트가 몰려 스왑으로 멈추는 걸 막아요.
 - **실기기:** 노드에 꽂힌 안드로이드 · 아이폰 수를 세요(`scaleout status`의 `A1 I1`). `--tags android-device`나 `ios-device`를 붙인 일은 빈 폰이 있는 노드에만, 폰 하나에 한 일씩 가요. 에뮬레이터 하나가 메모리 약 4.5GB를 쓰니, 8GB 노드는 실기기를 꽂아 쓰면 좋아요.
 - **CPU도 봐요:** 1분 부하(load)가 코어 수의 2배(`max_load_per_cpu`)를 넘는 기기에는 새 일을 안 줘요. 일이 없어도 마찬가지예요(CI 같은 다른 일일 수 있어서요). 노드 실행기도 시작 직전에 같은 기준을 봐요.
+- **CI 러너 일(큐 밖의 일):** 머신마다 GitHub Actions 러너가 지금 돌리는 잡 수를 세요(`Runner.Worker` 프로세스를 세고, GitHub 에는 묻지 않아요). `scaleout top`의 머신 줄에 `ok ci2`, WORK 에 머신마다 `◆ GitHub Actions` 한 줄, `scaleout status`에 `ci` 칸으로 보여요. 부하 때문에 그 머신에 못 가고 기다리는 일은 까닭에 「1 CI job (러너 이름, 2.8 cores) running there」를 같이 적어요. CI 잡이 없으면 화면은 전과 같고, 0.9.22 보다 옛 노드와 윈도 노드는 0으로 봐요.
+- **CI 잡이 도는 동안은 건드리지 않아요:** 디스크 정리가 Xcode 빌드 캐시(DerivedData)를 지우지 않고(건너뛰었다고 한 줄 알려요, 다른 정리는 그대로), 노드가 한가해져도 시뮬레이터 · 에뮬레이터 · 빌드 데몬을 끄지 않고 다음에 한가할 때 다시 봐요. 20분 동안 테스트가 없으면 시뮬레이터를 끄는 것도 그 머신은 건너뛰어요.
+- **일이 띄운 것만 꺼요:** 노드가 한가해지면 바빠지기 전에 없던 시뮬레이터 · 에뮬레이터와, 환경에 scaleout 작업 번호가 있고 CI 표시(`GITHUB_ACTIONS`, 러너 작업 폴더)가 없는 Gradle · Kotlin 데몬만 꺼요. 환경을 읽을 수 없는 데몬은 그대로 둬요. `node.conf`의 `KEEP_DEVICES=1`은 아무것도 끄지 않아요.
 - **CPU 칸:** 기기마다 벤치로 잰 칸 수(M1 2 · M4 3 · M4 Pro 5)가 있고, 빌드 · 전체 테스트 · 시뮬레이터 · 에뮬레이터 일은 2칸, 나머지는 1칸이에요(태그와 지시문 낱말로 알아보고, `--cpu N`으로 정할 수도 있어요). 칸이 차면 더 안 주지만, 부하가 코어 수보다 낮으면 한 개 더 줘요.
 - **기기 전체 정리:** Docker prune, 시뮬레이터 정리는 사람이 `scaleout cleanup 노드 --deep`으로 부를 때만 해요.
 
@@ -79,6 +82,7 @@ scaleout exec build-01 -- df -h                    # 노드에서 아무 명령
 ## 대시보드 · Claude 사용량
 - **`scaleout top`:** 미니와 노드들의 메모리 · 스왑 · 디스크 · 부하 · 일 · 꽂힌 폰, 대기열, 최근 일, 지금 일하는 Claude 세션과 그 세션이 띄운 서브에이전트, 토큰(서브에이전트 포함)을 한 화면에 보여 줘요. 서브에이전트는 세션 프로세스 안에서 돌고 계산은 Anthropic 서버에서 해서 대기열에 세지 않아요. 데몬이 모아 둔 것만 읽고 새로 고침 사이에는 잠들어서 CPU를 거의 안 써요.
 - **`scaleout usage`:** 이 기기의 모든 Claude 세션 토큰(5시간 · 오늘 · 7일)과 노드별로 한 일(토큰 · 비용 · 일 수 · 바빴던 시간)을 보여 줘요.
+- **`scaleout insights`의 「OUTSIDE THE QUEUE」:** 큐를 거치지 않고 머신을 채운 일을 보여 줘요. 머신마다 CI 잡이 돈 시간(5분마다 뜬 표본으로 어림)과, 세션이 이 기기에서 직접 돌린 무거운 명령(몇 번 · 얼마나 · 그중 기기가 바쁠 때 몇 번)이에요.
 - **초대 한 줄:** 맥이면 Homebrew와 Claude Code가 없을 때 같이 깔아요(`--no-brew` · `--no-claude`로 빼기). 그 뒤 그 맥에서 `claude`를 한 번 실행해 로그인만 하면 돼요.
 
 ## 레포 작업 · 세션 공통 규칙 · 도구 맞추기
@@ -86,6 +90,7 @@ scaleout exec build-01 -- df -h                    # 노드에서 아무 명령
 - **`scaleout claude-setup`:** 이 기기의 모든 Claude 세션에 적용돼요.
   - 전역 CLAUDE.md에 규칙 파일 가져오기 한 줄을 넣어요. 규칙 본문은 오픈소스에 있어서 업데이트를 따라가요.
   - 메모리 여유가 25% 아래이거나 부하(1분 load)가 코어 수의 3배를 넘고 건강한 노드가 있으면, 무거운 빌드 · 테스트 명령을 막고 노드로 보내라고 알려 주는 훅을 달아요(`SCALEOUT_LOCAL=1`로 우회).
+  - 이 기기가 바쁠 때(CI 잡이 도는 중이거나 부하가 코어 수의 3배 이상)는 평소 여기서 돌리던 작은 테스트(`vitest` · `jest` · `pytest` · `go test` · `dotnet test` …)도 막고 풀로 보내라고 짧게 알려요. 지금 바로 받을 노드가 있을 때만이에요. 읽기 · 편집 · git · grep · analyze 는 막지 않아요. `~/.config/scaleout/hook.conf`의 `BUSY_TESTS=off`로 꺼요.
 - **`scaleout provision 노드`:** 이 기기와 같은 버전으로 노드에 설치해요(fvm · Flutter 버전들 · CocoaPods · Node · Firebase CLI · Android 플랫폼 · Java). Homebrew 설치 · Xcode(Apple ID) · Android 라이선스 동의처럼 사람이 할 일은 알려만 줘요.
 
 ## 벤치마크 · 부하 시험 · 메모리 튜닝
@@ -111,7 +116,7 @@ scaleout exec build-01 -- df -h                    # 노드에서 아무 명령
 
 ## 그 밖
 - **스킬 동기화:** 오케스트레이터의 `~/.claude/skills · agents · commands`가 바뀌면 일 보내기 전에 노드로 자동 복사돼요(`scaleout sync-skills`로 직접도 가능).
-- **GitHub 러너:** `scaleout runner add 노드 --org 조직`으로 노드에 자체 호스팅 러너를 깔아요.
+- **GitHub 러너:** `scaleout runner add 노드 --org 조직`으로 노드에 자체 호스팅 러너를 깔아요. 러너가 돌리는 잡은 큐 밖의 일이라 `scaleout top`의 그 머신 줄에 `ci2`처럼 따로 보여요.
 - **보안:** 노드 키는 오케스트레이터에 「터널만 열 수 있게」 묶여 있어요. 노드 Claude는 강제 푸시, main · dev · release 푸시, 머지, 배포, `rm -rf`, `sudo`가 막혀 있어요(`~/.scaleout/settings/claude.json`).
 - **무거운 폴더 옮기기:** `tools/relocate.sh`로 작업 폴더 · 캐시를 외장 SSD로 옮기고 링크를 남겨요. 경로는 그대로예요.
 

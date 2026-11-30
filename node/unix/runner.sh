@@ -45,21 +45,43 @@ mem_free_pct() {
 # ── simulators / emulators / build daemons: what is running now, and stopping them ──
 booted_sims() { command -v xcrun >/dev/null 2>&1 && xcrun simctl list devices booted 2>/dev/null | sed -n 's/.*(\([0-9A-F-]\{36\}\)) (Booted).*/\1/p'; }
 running_emus() { command -v adb >/dev/null 2>&1 && adb devices 2>/dev/null | awk '/^emulator-[0-9]+/ {print $1}'; }
-build_daemons() { pgrep -f 'GradleDaemon|KotlinCompileDaemon' 2>/dev/null; }
+DAEMON_RE="${SCALEOUT_DAEMON_RE:-GradleDaemon|KotlinCompileDaemon}"
+build_daemons() { pgrep -f "$DAEMON_RE" 2>/dev/null; }
 stop_sim() { xcrun simctl shutdown "$1" >/dev/null 2>&1; }
 stop_emu() { adb -s "$1" emu kill >/dev/null 2>&1; }
 quit_simulator_app() { [ -z "$(booted_sims)" ] && pgrep -x Simulator >/dev/null 2>&1 && osascript -e 'quit app "Simulator"' >/dev/null 2>&1; true; }
+# A CI runner on this machine (GitHub Actions: one Runner.Worker per job it runs) starts simulators, emulators and build
+# daemons of its own. Stopping one of those fails its build, so only what a job here started is stopped.
+CI_PROC="${SCALEOUT_CI_PROC:-Runner.Worker}"
+ci_running() { pgrep -x "$CI_PROC" >/dev/null 2>&1; }
+env_of() {  # env_of <pid> -> the environment the process was started with, one NAME=value per line; nothing when it cannot be read
+  if [ -r "/proc/$1/environ" ]; then tr '\0' '\n' < "/proc/$1/environ" 2>/dev/null
+  elif [ "$(uname -s)" = Darwin ]; then ps eww -o command= -p "$1" 2>/dev/null | tr ' ' '\n'; fi   # after its command line
+}
+ours() {  # ours <pid> -> 0 only when a job here started the process: its environment carries the job's id (run_job exports it, a
+  # build daemon inherits it), and neither its environment, command line nor folder says a CI runner started it.
+  # A process whose environment cannot be read is not ours.
+  local e; e="$(env_of "$1")"
+  printf '%s\n' "$e" | grep -q '^SCALEOUT_JOB_ID=.' || return 1
+  printf '%s\n%s\n%s\n' "$e" "$(ps -o args= -p "$1" 2>/dev/null)" "$(readlink "/proc/$1/cwd" 2>/dev/null)" \
+    | grep -qE '^GITHUB_ACTIONS=true$|^RUNNER_(WORKSPACE|TEMP)=.|/gh-runners/|/actions-runner[^/]*/|/_work/' && return 1
+  return 0
+}
 
 baseline() {  # remember what was already running when the node got busy
   { booted_sims | sed 's/^/sim /'; running_emus | sed 's/^/emu /'; build_daemons | sed 's/^/pid /'; } > "$B/devices.baseline" 2>/dev/null
 }
-release() {  # node is idle again: stop simulators, emulators and build daemons the jobs started (never the ones from before)
+release() {  # node is idle again: stop what the jobs started and only that (never what ran before, never what CI started).
+  # Simulators and emulators that were not running when the node got busy; build daemons that were not running then and are ours.
+  # While a CI job runs here nothing is stopped (a simulator it booted cannot be told from ours): the baseline stays and
+  # this is looked at again the next time the node is idle.
   [ -f "$B/devices.baseline" ] || return 0
   [ "${KEEP_DEVICES:-0}" = 1 ] && { rm -f "$B/devices.baseline"; return 0; }
+  ci_running && return 0
   local x n=0
   for x in $(booted_sims); do grep -qx "sim $x" "$B/devices.baseline" || { stop_sim "$x"; n=$((n + 1)); }; done
   for x in $(running_emus); do grep -qx "emu $x" "$B/devices.baseline" || { stop_emu "$x"; n=$((n + 1)); }; done
-  for x in $(build_daemons); do grep -qx "pid $x" "$B/devices.baseline" || { kill "$x" 2>/dev/null; n=$((n + 1)); }; done
+  for x in $(build_daemons); do grep -qx "pid $x" "$B/devices.baseline" || ! ours "$x" || { kill "$x" 2>/dev/null; n=$((n + 1)); }; done
   quit_simulator_app
   rm -f "$B/devices.baseline"
   [ "$n" -gt 0 ] && echo "$(date '+%F %T') idle: stopped $n simulator/emulator/daemon(s) started by jobs" >> "$B/runner.log"
