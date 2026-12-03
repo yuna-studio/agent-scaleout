@@ -1674,6 +1674,147 @@ class DispatchFailure(unittest.TestCase):
         self.assertNotIn("dispatch_error", job)
         self.assertTrue(saved)
 
+class ReserveForBigJob(unittest.TestCase):
+    """2026-12-03: emulator jobs (12.3 GB with the reserve) waited hours for the one machine with an emulator while small
+    jobs took every gigabyte that freed there. After reserve_min minutes the big job holds that machine."""
+
+    def setUp(self):
+        self.t = 1_800_000_000
+        self.dir = TMP / f"reserve-jobs-{id(self)}"
+        self.dir.mkdir()
+        self.keep = {k: getattr(so, k) for k in ("now", "jobs_dir", "load_cfg", "refresh_metrics", "dispatch", "collect", "maintain")}
+        self.cfg = {"version": 2, "orchestrator": {}, "skills": {"paths": [], "auto": False},
+                    "defaults": {**so.DEFAULTS, "min_free_mem_pct": 0, "min_free_disk_gb": 0, "max_load_per_cpu": 1000, "reserve_min": 10},
+                    "nodes": {"ryzen": {"max_jobs": 8, "agent": "claude", "tags": ["emulator"], "os": "Linux"},
+                              "mac": {"max_jobs": 4, "agent": "claude", "os": "Darwin"}}}
+        self.base = {"ryzen": (31.0, 9.0), "mac": (16.0, 6.0)}   # total, used by other things
+        self.sent = []
+        so.now = lambda: self.t
+        so.jobs_dir = lambda: self.dir
+        so.load_cfg = lambda: self.cfg
+        so.refresh_metrics = lambda cfg, *a, **k: self.metrics()
+        so.collect = lambda cfg, j, metrics: None
+        so.maintain = lambda cfg, metrics: None
+
+        def dispatch(cfg, j, name):
+            j.update(status="running", node=name, dispatched_at=self.t)
+            self.sent.append((self.t, j["id"], name))
+            return True
+        so.dispatch = dispatch
+
+    def tearDown(self):
+        for k, v in self.keep.items():
+            setattr(so, k, v)
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def metrics(self):
+        out = {}
+        for name, (total, used) in self.base.items():
+            mine = [j for j in so.all_jobs() if j.get("node") == name and j["status"] == "running"]
+            used += sum(j["mem_gb"] for j in mine)
+            out[name] = {"online": True, "ts": self.t, "runner": True, "agents": ["claude"], "os": self.cfg["nodes"][name]["os"],
+                         "cpus": 16, "load": 0, "disk_free_gb": 500, "mem_total_gb": total,
+                         "mem_free_pct": max(0.0, (total - used) / total * 100), "running": len(mine), "queued": 0}
+        return out
+
+    def job(self, jid, mem, tags=(), node=None, status="queued", **kw):
+        j = {"id": jid, "status": status, "created": self.t, "created_ns": len(self.sent) + len(list(self.dir.iterdir())),
+             "tags": list(tags), "agent": "default", "mem_gb": mem, "history": [], "attempts": 0, "node": node, **kw}
+        if status == "running":
+            j.setdefault("dispatched_at", self.t - 3600)
+        so.save_job(j)
+        return j
+
+    def run_day(self, minutes, per_min=2, small_runs=8):
+        """Every minute: running small jobs older than small_runs minutes finish, per_min new small jobs come in, a tick runs."""
+        for m in range(minutes):
+            self.t += 60
+            for j in so.all_jobs():
+                if j["status"] == "running" and j["id"].startswith("s") and self.t - j["dispatched_at"] >= small_runs * 60:
+                    j.update(status="done", finished_at=self.t, logged=True)
+                    so.save_job(j)
+            for k in range(per_min):
+                self.job(f"s{self.t}-{k}", 2)
+            so.tick()
+            big = so.read_json(so.job_path("emu1"), {})
+            if big.get("status") == "running":
+                return m + 1
+        return None
+
+    def full_ryzen(self):
+        for i in range(8):   # eight small jobs fill the Ryzen: 31 - 9 - 16 = 6 GB free
+            self.job(f"s0{i}", 2, node="ryzen", status="running", dispatched_at=self.t - 60 * i)   # one ends each minute
+        self.job("emu1", 10.8, tags=["emulator"])   # + mem_reserve 1.5 = 12.3
+
+    def test_without_reserve_the_big_job_starves(self):
+        self.cfg["defaults"]["reserve_min"] = 0
+        self.full_ryzen()
+        self.assertIsNone(self.run_day(180), "small jobs keep taking the freed memory")
+        self.assertIn("ryzen: memory", so.read_json(so.job_path("emu1"), {})["wait"])
+
+    def test_big_job_gets_the_machine_after_reserve_min(self):
+        self.full_ryzen()
+        started = self.run_day(180)
+        self.assertIsNotNone(started, "the emulator job never started")
+        self.assertLessEqual(started, 10 + 6, "reserve_min, then the Ryzen drains a job a minute until 12.3 GB are free")
+        self.assertGreaterEqual(started, 10)
+        big = so.read_json(so.job_path("emu1"), {})
+        self.assertEqual(big["node"], "ryzen")
+        self.assertNotIn("reserved", big)
+        self.assertTrue(any(h["event"] == "reserved" and h["node"] == "ryzen" for h in big["history"]))
+        held_from = next(h["t"] for h in big["history"] if h["event"] == "reserved")
+        while_held = [(t, n) for t, jid, n in self.sent if held_from <= t < big["dispatched_at"] and jid != "emu1"]
+        self.assertTrue(while_held, "small jobs kept coming")
+        self.assertTrue(all(n == "mac" for t, n in while_held), while_held)   # ... and went to the Mac, not the held Ryzen
+        self.assertEqual(so.reservations(so.all_jobs()), {}, "the hold ends once the job runs")
+
+    def test_reserved_shows_and_survives_a_restart(self):
+        self.full_ryzen()
+        so.tick()            # starts waiting for memory
+        self.t += 11 * 60
+        so.tick()
+        big = so.read_json(so.job_path("emu1"), {})
+        self.assertEqual(big["reserved"], {"node": "ryzen", "gb": 10.8})
+        self.assertTrue(big["wait"].startswith("ryzen reserved for it"), big["wait"])
+        # a new process (daemon restarted) reads the hold back from the job files
+        self.assertEqual(so.reservations(so.all_jobs()), {"ryzen": {"job": "emu1", "gb": 10.8}})
+        j = so.read_json(so.job_path("s07"), {}); j.update(status="done", finished_at=self.t, logged=True); so.save_job(j)
+        small = self.job("s-new", 2)   # 8 GB free on the Ryzen now: it would fit, but 8 - 1.5 - 2 leaves less than 10.8
+        self.cfg["nodes"]["mac"].update(hold_from=self.t - 1, hold_until=self.t + 3600)   # nowhere else to go: it waits and says why
+        so.tick()
+        self.assertIn("ryzen: reserved for emu1", so.read_json(so.job_path("s-new"), {})["wait"])
+        # a job that still leaves the big one its room goes in (an exception to the hold): 18 GB free - 1.5 - 2 >= 10.8
+        m = self.metrics()
+        hold = {"ryzen": {"job": "emu1", "gb": 10.8}}
+        roomy = {**m, "ryzen": {**m["ryzen"], "mem_free_pct": 18 / 31 * 100}}
+        self.assertEqual(so.pick_node(self.cfg, small, roomy, {"ryzen": 2}, reserved=hold), "ryzen")
+        why = {}
+        self.assertIsNone(so.pick_node(self.cfg, small, m, {"ryzen": 7}, reserved=hold, why=why))   # 8 GB free: no
+        self.assertTrue(why["ryzen"].startswith("reserved for emu1"), why)
+        self.assertEqual(so.pick_node(self.cfg, {**big, "status": "queued"}, roomy, {"ryzen": 2}, reserved=hold), "ryzen", "not held from its own job")
+
+    def test_no_hold_when_it_never_fits_and_older_job_first(self):
+        self.full_ryzen()
+        self.job("emu2", 10.8, tags=["emulator"])   # handed in later
+        self.job("huge", 40, tags=["emulator"])     # more than the whole Ryzen
+        so.tick()
+        self.t += 11 * 60
+        so.tick()
+        self.assertEqual(so.read_json(so.job_path("emu1"), {})["reserved"]["node"], "ryzen")
+        self.assertNotIn("reserved", so.read_json(so.job_path("emu2"), {}), "the older job holds it")
+        self.assertIn("ryzen: reserved for emu1", so.read_json(so.job_path("emu2"), {})["wait"])
+        self.assertNotIn("reserved", so.read_json(so.job_path("huge"), {}), "would not fit even on an empty machine")
+        # with two machines that could take it, the one with more free memory is held
+        self.cfg["nodes"]["mac"]["tags"] = ["emulator"]
+        self.base["mac"] = (32.0, 20.0)   # 8 GB free (more than the Ryzen's 6) but busy: the 12.3 GB are not there yet
+        for i in range(4):
+            self.job(f"sm{i}", 1, node="mac", status="running")
+        j = so.read_json(so.job_path("emu1"), {}); j.pop("reserved"); so.save_job(j)
+        so.tick()
+        self.assertEqual(so.read_json(so.job_path("emu1"), {})["reserved"]["node"], "mac")
+        self.assertEqual(so.read_json(so.job_path("emu2"), {})["reserved"]["node"], "ryzen")
+
+
 if __name__ == "__main__":
     try:
         unittest.main(verbosity=2)
