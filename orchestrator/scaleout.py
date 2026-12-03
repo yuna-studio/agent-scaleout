@@ -34,7 +34,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-VERSION = "0.9.21"
+VERSION = "0.9.22"
 HOME = Path.home()
 CONF_DIR = Path(os.environ.get("SCALEOUT_CONF", HOME / ".config" / "scaleout"))
 STATE_DIR = Path(os.environ.get("SCALEOUT_STATE", HOME / ".local" / "state" / "scaleout"))
@@ -60,6 +60,7 @@ DEFAULTS: Dict[str, Any] = {
     "node_wait_min": 10,
     "unpin_min": 10,             # a -w job that waited this long and needs nothing only that machine has may go to another one (0 = never)
     "mem_reserve_gb": 1.5,
+    "reserve_min": 10,           # a job that waited this long only for memory holds one machine: it takes no new job until the job fits (0 = never)
     "max_load_per_cpu": 2.0,     # a busy node whose 1-minute load is above this × cores gets no new job (simulators are CPU-heavy)
     "reap_idle_min": 20,         # simulators/emulators with no test running this long are shut down (0 = never), here and on nodes       # memory a node always keeps free when the scheduler fits jobs into it
     "max_artifacts_mb": 1024,    # a job's screenshots/videos/logs larger than this stay on the node
@@ -1566,8 +1567,10 @@ def job_mem_gb(j: Dict[str, Any], node: str) -> float:
 def pick_node(cfg: Dict[str, Any], j: Dict[str, Any], metrics: Dict[str, Dict[str, Any]], load: Dict[str, int],
               dev_load: Optional[Dict[Tuple[str, str], int]] = None, planned_gb: Optional[Dict[str, float]] = None,
               cpu_used: Optional[Dict[str, int]] = None, why: Optional[Dict[str, str]] = None,
-              planned_disk: Optional[Dict[str, float]] = None) -> Optional[str]:
-    """Best node for a job, or None. `why` collects, per node, the reason it was passed over (shown while a job waits)."""
+              planned_disk: Optional[Dict[str, float]] = None, reserved: Optional[Dict[str, Dict[str, Any]]] = None) -> Optional[str]:
+    """Best node for a job, or None. `why` collects, per node, the reason it was passed over (shown while a job waits).
+    `reserved`: machines held for an older job (node -> {"job", "gb"}), see reserve_node."""
+    reserved = reserved or {}
     why = why if why is not None else {}
     dev_load = dev_load or {}
     planned_gb = planned_gb if planned_gb is not None else {}
@@ -1633,6 +1636,11 @@ def pick_node(cfg: Dict[str, Any], j: Dict[str, Any], metrics: Dict[str, Dict[st
             continue
         if st.get("mem_total_gb"):
             free_gb = float(st["mem_total_gb"]) * float(st.get("mem_free_pct", 0)) / 100 - planned_gb.get(name, 0.0)
+            r = reserved.get(name)
+            if busy and r and r["job"] != j.get("id") \
+                    and free_gb - float(cfg["defaults"].get("mem_reserve_gb", 1.5)) - job_mem_gb(j, name) < float(r["gb"]):
+                why[name] = f"reserved for {r['job']} (needs {float(r['gb']):.1f} GB)"
+                continue   # held until that job fits; a job that leaves it room still goes in
             if busy and free_gb - cfg["defaults"].get("mem_reserve_gb", 1.5) < job_mem_gb(j, name):
                 why[name] = f"memory {free_gb:.1f} GB free, job needs {job_mem_gb(j, name):.1f}"
                 continue   # an idle node always takes one job: its own memory guard still protects it
@@ -2279,6 +2287,54 @@ class TickLock:
         self.f.close()
 
 
+HOLD_STILL = re.compile(r"^(memory |load |CPU units|disk |\d+ job\(s\) running)")   # passing reasons: a held machine stays held
+
+
+def reserve_node(cfg: Dict[str, Any], j: Dict[str, Any], why: Dict[str, str], metrics: Dict[str, Dict[str, Any]],
+                 planned_gb: Dict[str, float], reserved: Dict[str, Dict[str, Any]]) -> None:
+    """A job that could not be placed: once it has waited `reserve_min` minutes only for memory, hold one machine for it.
+    Without this small jobs fill every gigabyte as it frees and a big one (an emulator) never sees enough free at once.
+    The machine is one that would take the job but for its memory, can hold it at all, is not held for an older job, and
+    has the most free (the likeliest to fit first). It keeps a job held while it is only busy (memory, load, job slots)."""
+    mins = float(cfg["defaults"].get("reserve_min") or 0)
+    mem = [k for k, v in why.items() if k != "*" and v.startswith("memory ")]
+    waits = mem or [k for k, v in why.items() if k != "*" and v.startswith("reserved for ")]   # behind another job's hold counts too
+    if not waits and not j.get("reserved"):
+        j.pop("mem_since", None)
+        return
+    j.setdefault("mem_since", now())
+    have = (j.get("reserved") or {}).get("node")
+    if mins and have and have not in reserved and HOLD_STILL.match(why.get(have, "")):
+        r = j["reserved"]
+    else:
+        def room(k: str) -> float:
+            st = metrics.get(k, {})
+            return float(st.get("mem_total_gb") or 0) * float(st.get("mem_free_pct", 0) or 0) / 100 - planned_gb.get(k, 0.0)
+        keep = float(cfg["defaults"].get("mem_reserve_gb", 1.5))
+        fit = [k for k in mem if k not in reserved and float(metrics.get(k, {}).get("mem_total_gb") or 0) - keep >= job_mem_gb(j, k)]
+        if not mins or now() - float(j["mem_since"]) < mins * 60 or not fit:
+            j.pop("reserved", None)
+            if not waits:
+                j.pop("mem_since", None)
+            return
+        k = max(fit, key=room)
+        r = {"node": k, "gb": round(job_mem_gb(j, k), 1)}
+        if (j.get("reserved") or {}).get("node") != k:
+            j.setdefault("history", []).append({"t": now(), "event": "reserved", "node": k, "why": f"waited {int((now() - float(j['mem_since'])) / 60)} min for memory"})
+    j["reserved"] = r
+    reserved[r["node"]] = {"job": j["id"], "gb": r["gb"]}
+
+
+def reservations(jobs: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """Machines held for a waiting job, as the last tick left them: node -> {"job", "gb"} (the older job first)."""
+    out: Dict[str, Dict[str, Any]] = {}
+    for j in jobs:
+        r = j.get("reserved") or {}
+        if j.get("status") == "queued" and r.get("node") and r["node"] not in out:
+            out[r["node"]] = {"job": j["id"], "gb": r.get("gb", 0)}
+    return out
+
+
 def tick(verbose: bool = False) -> None:
     with TickLock() as got:
         if not got:
@@ -2314,21 +2370,26 @@ def tick(verbose: bool = False) -> None:
             reported = int(st.get("running", 0)) + int(st.get("queued", 0))
             reported -= sum(1 for j in jobs if j.get("node") == name and j.get("finished_at", 0) >= st.get("ts", 0))
             load[name] = max(load.get(name, 0), reported)
+        reserved: Dict[str, Dict[str, Any]] = {}   # filled oldest job first, so an older job holds a machine before a younger one asks
         for j in jobs:
             if j.get("status") != "queued":
                 continue
             if read_json(job_path(j["id"]), {"status": "queued"}).get("status") != "queued":   # cancelled since the tick read it
                 continue
             why: Dict[str, str] = {}
-            name = pick_node(cfg, j, metrics, load, dev_load, planned_gb, cpu_used, why, planned_disk)
+            name = pick_node(cfg, j, metrics, load, dev_load, planned_gb, cpu_used, why, planned_disk, reserved)
             if not name and may_move(cfg, j):   # never to the orchestrator: it is kept free for the sessions on it
                 others = [k for k, n in cfg["nodes"].items() if k != j["want_node"] and not n.get("local")]
-                name = pick_node(cfg, {**j, "want_node": None, "only": others}, metrics, load, dev_load, planned_gb, cpu_used, why, planned_disk) if others else None
+                name = pick_node(cfg, {**j, "want_node": None, "only": others}, metrics, load, dev_load, planned_gb, cpu_used, why, planned_disk, reserved) if others else None
                 if name:
                     j.update({"moved_from": j["want_node"], "moved_cpus": metrics[name].get("cpus"), "moved_gb": metrics[name].get("mem_total_gb")})
             if not name:
+                was = (j.get("reserved"), j.get("mem_since"))
+                reserve_node(cfg, j, why, metrics, planned_gb, reserved)
                 wait = "; ".join(f"{k}: {v}" for k, v in sorted(why.items()) if k != "*") or "no nodes"
-                if wait != j.get("wait", ""):
+                if j.get("reserved"):
+                    wait = f"{j['reserved']['node']} reserved for it (takes no new job until it fits); " + wait
+                if wait != j.get("wait", "") or was != (j.get("reserved"), j.get("mem_since")):
                     j["wait"] = wait
                     save_job(j)
                 continue
@@ -2343,6 +2404,8 @@ def tick(verbose: bool = False) -> None:
                 save_job(j)
                 continue
             j.pop("wait", None)
+            j.pop("reserved", None)
+            j.pop("mem_since", None)
             if j.get("moved_from"):
                 j["history"].append({"t": now(), "event": "unpinned", "node": name, "why": f"waited {int((now() - j['created']) / 60)} min for {j['moved_from']}"})
             if why.get("*"):
@@ -2662,6 +2725,8 @@ def cmd_jobs(a) -> None:
             continue
         say(f"{j['id']:<20} {j['status']:<10} {where}tries={j.get('attempts', 0)}  {age}"
             + (f"  waits: {j['wait']}" if j.get("status") == "queued" and j.get("wait") else ""))
+    for name, r in sorted(reservations(all_jobs()).items()):
+        say(f"{label_of(cfg, name)}: reserved for {r['job']} (takes no new job until its {float(r['gb']):.1f} GB fit)")
 
 
 HOUSEKEEP = STATE_DIR / "housekeep.json"
@@ -3228,6 +3293,8 @@ def cmd_status(a) -> None:
         say(f"{pad(label_of(cfg, name), nw)}{role_of(cfg, name):<14}{fmt_os(st, cfg['nodes'].get(name)):<14}{pad(c(h, C_OK if h == 'ok' else C_WARN), 12)}{route:<8}{str(st.get('mem_free_pct', '-')) + '%':>9}{str(st.get('disk_free_gb', '-')) + 'GB':>11}"
             f"{str(st.get('load', '-')):>8}{fmt_gpu(st):>6}{str(st.get('running', 0)) + '+' + str(st.get('queued', 0)):>7}  {fmt_devices(st):<9}{','.join(st.get('agents') or []) or '-'}")
     q = [j for j in all_jobs() if j.get("status") in ("queued", "dispatched", "running")]
+    for name, r in sorted(reservations(q).items()):
+        say(f"  {label_of(cfg, name)}: reserved for {r['job']} (takes no new job until its {float(r['gb']):.1f} GB fit)")
     say(f"queue: {sum(1 for j in q if j['status'] == 'queued')} waiting · {sum(1 for j in q if j['status'] != 'queued')} running")
     say("spec (placing weighs these with the free % above; `scaleout spec --for TEXT` shows where a job would go):")
     for name in sorted(metrics):
@@ -5198,6 +5265,7 @@ def top_lines(cfg: Dict[str, Any], lu: "LocalUsage", interval: int, width: int =
     if not local:
         rows.append(machine(label_of(cfg, LOCAL), "orchestrator", fmt_os({"os": platform.system(), "arch": platform.machine()}), "ok",
                             {**me, "running": "-", "queued": "-"}, f"{me.get('swap_gb', '-')}G"))
+    held_for = reservations(all_jobs())
     for name in sorted(cfg["nodes"], key=lambda x: (x not in local, x)):
         st = read_json(node_state_path(name), {})
         h = node_health(cfg, name, st) if cfg["nodes"][name].get("pending") is not True else "pending"
@@ -5206,7 +5274,9 @@ def top_lines(cfg: Dict[str, Any], lu: "LocalUsage", interval: int, width: int =
             h = f"{h} {age // 60}m"
         rows.append(machine(label_of(cfg, name), role_of(cfg, name), fmt_os(st, cfg["nodes"][name]), h[:7], st,
                             f"{st['swap_gb']}G" if st.get("swap_gb") is not None else f"{me.get('swap_gb', '-')}G" if name in local else "-"))
-    L.extend(box("MACHINES", rows, width, f"{len(rows) - 1} in the pool"))
+        if name in held_for:
+            rows.append(c(f"    reserved for {held_for[name]['job']} (no new job until its {float(held_for[name]['gb']):.1f} GB fit)", C_WARN))
+    L.extend(box("MACHINES", rows, width, f"{len(rows) - 1 - len(held_for.keys() & set(cfg['nodes']))} in the pool"))
     try:
         L.extend(box("EFFICIENCY", efficiency_lines(cfg, all_jobs(), nw), width, "load = per core (full at 2×) · strain = the fullest gate"))
     except Exception:   # the dashboard never dies on a state file it cannot read
