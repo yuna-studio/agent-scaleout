@@ -69,10 +69,11 @@ running_jobs() {  # jobs whose agent runs now: started, no rc, and its process a
   done
   echo "$n"
 }
-dd_drop() {  # dd_drop <folder>|orphans -> how many Xcode build caches (DerivedData) went
+dd_drop() {  # dd_drop <folder>|orphans [idle days] -> how many Xcode build caches (DerivedData) went
   # Xcode keeps one build cache per workspace path (4-8 GB for a Flutter app) and never removes it, so every repo work tree
   # that built for iOS leaves one behind. Drop the caches of workspaces under <folder>, or ("orphans") of workspaces
   # that no longer exist. A workspace on an external disk that is not mounted right now is not an orphan.
+  # With [idle days], the cache of a workspace that is still there goes too once nothing in it was built for that long.
   local root="${DERIVED_DATA:-$HOME/Library/Developer/Xcode/DerivedData}" d ws vol n=0
   [ -d "$root" ] && command -v plutil >/dev/null 2>&1 || { echo 0; return; }
   for d in "$root"/*/; do
@@ -80,8 +81,11 @@ dd_drop() {  # dd_drop <folder>|orphans -> how many Xcode build caches (DerivedD
     ws="$(plutil -extract WorkspacePath raw "$d/info.plist" 2>/dev/null)" || continue
     [ -n "$ws" ] || continue
     if [ "$1" = orphans ]; then
-      [ -e "$ws" ] && continue
-      case "$ws" in /Volumes/*) vol="/Volumes/$(printf '%s' "$ws" | cut -d/ -f3)"; [ -d "$vol" ] || continue ;; esac
+      if [ -e "$ws" ]; then
+        [ -n "${2:-}" ] && [ -z "$(find "$d" -maxdepth 2 -mtime -"$2" 2>/dev/null | head -1)" ] || continue
+      else
+        case "$ws" in /Volumes/*) vol="/Volumes/$(printf '%s' "$ws" | cut -d/ -f3)"; [ -d "$vol" ] || continue ;; esac
+      fi
     else
       case "$ws" in "$1"/*) ;; *) continue ;; esac
     fi
@@ -163,6 +167,115 @@ reclaim_wts() {  # reclaim_wts <free GB wanted> [idle days] -> how many repo wor
     rm -rf "$w"; dd_drop "$w" >/dev/null; rmdir "$w.lock" 2>/dev/null; n=$((n + 1))
   done
   if [ "$n" -gt 0 ]; then for r in "$B"/repos/*.git; do [ -d "$r" ] && git -C "$r" worktree prune 2>/dev/null; done; fi
+  echo "$n"
+}
+# ── what finished jobs leave on the disk: repo copies, simulators and emulator images they made, temp files ──
+AVD_HOME="${ANDROID_AVD_HOME:-$HOME/.android/avd}"
+SIM_HOME="$HOME/Library/Developer/CoreSimulator/Devices"
+drop_copies() {  # drop_copies -> how many repo copies went
+  # Every folder the orchestrator sends jobs from gets its own copy here, with the whole history (100-500 MB). A session's
+  # work tree is used for a few days and never again, so the copies only pile up. One goes once no job of the last days
+  # left a ref in it (gc removed the older ones just before), none of its work trees is left and nothing holds a lock.
+  # A copy asked for in the last 2 hours stays (repo-init stamps it): its first push may still be on the way.
+  local r s refs n=0
+  command -v git >/dev/null 2>&1 || { echo 0; return; }
+  for r in "$B"/repos/*.git; do
+    [ -d "$r" ] || continue
+    s="$r/scaleout-asked"; [ -f "$s" ] || s="$r"                     # a copy from an older version has no stamp
+    [ -n "$(find "$s" -maxdepth 0 -mmin -120 2>/dev/null)" ] && continue
+    ls -d "${r%.git}"-wt[0-9]* >/dev/null 2>&1 && continue          # a work tree, or the lock of one being made
+    refs="$(git -C "$r" for-each-ref --count=1 refs/scaleout 2>/dev/null)" || continue
+    [ -n "$refs" ] && continue
+    rm -rf "$r"; n=$((n + 1))
+  done
+  echo "$n"
+}
+inventory() {  # every simulator and emulator image here, running or not: "sim <udid>" / "avd <name>", and "simctl ok" when the
+  # simulator list could be read (a list that failed once must not make every simulator look new the next time)
+  local f l
+  if command -v xcrun >/dev/null 2>&1 && l="$(xcrun simctl list devices 2>/dev/null </dev/null)"; then
+    printf '%s\n' "$l" | sed -n 's/.*(\([0-9A-F-]\{36\}\)) (.*/sim \1/p'
+    echo "simctl ok"
+  fi
+  for f in "$AVD_HOME"/*.ini; do [ -f "$f" ] && echo "avd $(basename "$f" .ini)"; done
+  return 0
+}
+made_note() {  # made_note <inventory from when a job started>: what is here now and was not then was made while the job ran
+  local before="$1" x
+  [ -f "$before" ] || return 0
+  inventory | while read -r x; do
+    case "$x" in
+      "sim "*) grep -qx "simctl ok" "$before" || continue ;;
+      "avd "*) ;;
+      *) continue ;;
+    esac
+    grep -qxF -- "$x" "$before" || grep -qxF -- "$x" "$B/devices.made" 2>/dev/null || echo "$x" >> "$B/devices.made"
+  done
+  return 0
+}
+made_drop() {  # made_drop <idle days> -> "<simulators> <emulator images>" deleted
+  # A job that wants its own simulator or emulator image creates one (1.5-5 GB once an app ran in it) and nothing deleted
+  # it afterwards. The ones made while jobs ran (devices.made, kept by the runner) go once nobody used them for <idle days>.
+  # What was here before stays, and so does the last emulator image (without one the node no longer offers `emulator`).
+  # The clones Xcode makes for parallel tests (XCTestDevices) go the same way. PRUNE_DEVICES=0 in node.conf turns it off.
+  local days="$1" x id d s=0 e=0 left gone="$B/devices.gone.$$"
+  [ "${PRUNE_DEVICES:-1}" = 0 ] && { echo "0 0"; return; }
+  if [ -s "$B/devices.made" ]; then
+    left="$(ls "$AVD_HOME"/*.ini 2>/dev/null | wc -l | tr -d ' ')"; : > "$gone"
+    while read -r x; do
+      id="${x#* }"
+      case "$x" in
+        "sim "*)
+          d="$SIM_HOME/$id"
+          [ -d "$d" ] || { echo "$x" >> "$gone"; continue; }            # deleted by hand meanwhile
+          booted_sims </dev/null | grep -qx "$id" && continue
+          [ -n "$(find "$d/device.plist" -mtime -"$days" 2>/dev/null)" ] && continue   # booted or shut down in the last days
+          xcrun simctl delete "$id" >/dev/null 2>&1 </dev/null && { s=$((s + 1)); echo "$x" >> "$gone"; } ;;
+        "avd "*)
+          d="$AVD_HOME/$id.avd"
+          [ -f "$AVD_HOME/$id.ini" ] || { echo "$x" >> "$gone"; continue; }
+          [ "$left" -le 1 ] && continue
+          pgrep -f -- "-avd $id( |\$)|@$id( |\$)" >/dev/null 2>&1 && continue
+          [ -n "$(find "$d" -maxdepth 1 -mtime -"$days" 2>/dev/null | head -1)" ] && continue
+          rm -rf "$d" "$AVD_HOME/$id.ini"; e=$((e + 1)); left=$((left - 1)); echo "$x" >> "$gone" ;;
+      esac
+    done < "$B/devices.made"
+    if [ -s "$gone" ]; then grep -vxF -f "$gone" "$B/devices.made" > "$B/devices.made.tmp"; mv "$B/devices.made.tmp" "$B/devices.made"; fi
+    rm -f "$gone"
+  fi
+  d="$HOME/Library/Developer/XCTestDevices"
+  if [ -d "$d" ] && ! pgrep -x xcodebuild >/dev/null 2>&1; then
+    for x in "$d"/*/; do
+      [ -f "$x/device.plist" ] && [ -z "$(find "$x/device.plist" -mtime -"$days" 2>/dev/null)" ] || continue
+      xcrun simctl --set testing delete "$(basename "$x")" >/dev/null 2>&1 </dev/null || rm -rf "$x"
+      s=$((s + 1))
+    done
+  fi
+  echo "$s $e"
+}
+tmp_drop() {  # tmp_drop -> how many leftovers of test and build runs went from the temp folder
+  # A `flutter test` that is stopped leaves its compiled tests there (dart_test.kernel.*, about 2 GB each time), and the
+  # system clears the folder only on restart. Only this user's entries that nothing wrote to for a day.
+  local t="${TMPDIR:-}" p n=0
+  [ -d "$t" ] || t="$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null)"; [ -d "$t" ] || t=/tmp
+  t="${t%/}"
+  for p in "$t"/dart_test.* "$t"/flutter_tools.* "$t"/flutter_test* "$t"/tmp.* "$t"/playwright* "$t"/puppeteer* \
+           "$t"/maestro* "$t"/kotlin-daemon.* "$t"/pip-* "$t"/npm-*; do
+    [ -e "$p" ] && [ -O "$p" ] || continue
+    [ -n "$(find "$p" -maxdepth 1 -mmin -1440 2>/dev/null | head -1)" ] && continue
+    rm -rf "$p" 2>/dev/null && n=$((n + 1))
+  done
+  echo "$n"
+}
+sysimg_drop() {  # sysimg_drop -> how many Android system images went: the ones no emulator image here uses (2-6 GB each)
+  local root="$SDK_DIR/system-images" d rel n=0
+  [ -d "$root" ] || { echo 0; return; }
+  for d in "$root"/*/*/*/; do
+    [ -d "$d" ] || continue
+    rel="${d#"$root"/}"; rel="system-images/${rel%/}"
+    grep -qsF -- "$rel" "$AVD_HOME"/*.avd/config.ini && continue
+    rm -rf "$d"; n=$((n + 1))
+  done
   echo "$n"
 }
 own_peak() {  # own_peak <jid>: keep the most memory the job's own processes held (Linux: they carry its SCALEOUT_JOB_ID), MB
@@ -353,7 +466,8 @@ PY
       done
       git -C "$r" gc --auto -q 2>/dev/null
     done
-    echo "removed $n, work trees $(reclaim_wts 0 "$days"), xcode caches $(dd_drop orphans)" ;;
+    # in this order: a copy can go in the same pass as its last work tree
+    echo "removed $n, work trees $(reclaim_wts 0 "$days"), xcode caches $(dd_drop orphans "$days"), repo copies $(drop_copies), simulators and emulators $(made_drop "$days"), temp $(tmp_drop)" ;;
 
   cleanup)  # cleanup [aggressive|deep] [GB wanted, default 20]  — free disk safely; prints GB before -> after
     before="$(disk_free_gb)"; want="${2:-20}"
@@ -364,6 +478,7 @@ PY
       [ -d "$p" ] && rm -rf "$p" 2>/dev/null
     done
     wts="$(reclaim_wts "$want")"   # idle repo work trees, least recently used first, until <GB wanted> is free
+    drop_copies >/dev/null; sysimg_drop >/dev/null   # copies whose last work tree just went; system images no emulator uses
     if [ "${1:-}" = deep ] || { [ "${1:-}" = aggressive ] && [ "$(disk_free_gb)" -lt "$want" ]; }; then   # caches under $HOME only — rebuilt on demand
       for p in "$HOME/.gradle/caches" "$HOME/.cache" "$HOME/Library/Caches"; do [ -d "$p" ] && rm -rf "$p"/* 2>/dev/null; done
     fi
@@ -432,7 +547,7 @@ PY
     printf '{"result":"load job: %s ms on %s","ms":%s}\n' "$e" "$(j "$(hostname)")" "$e" ;;
 
   repo-init)  # repo-init <name> -> the node's bare copy of an orchestrator repo (git sends only missing objects)
-    r="$B/repos/$1.git"; [ -d "$r" ] || git init -q --bare "$r"; echo "$r" ;;
+    r="$B/repos/$1.git"; [ -d "$r" ] || git init -q --bare "$r"; touch "$r/scaleout-asked"; echo "$r" ;;   # gc leaves a copy just asked for alone
   repo-checkout)  # repo-checkout <name> <commit> [<job>] -> a locked work tree at <commit>; ignored files (build caches) are kept
     r="$B/repos/$1.git"; i=1
     top=$(( ${MAX_JOBS:-2} + 2 )); [ "$top" -lt 8 ] && top=8   # room for every job this node may run, and a spare
@@ -458,6 +573,8 @@ PY
     git update-ref "refs/scaleout/result/$3" "$c" && echo "$c" ;;
   repo-unlock) stray "$1" stop >/dev/null; rm -rf "$1.lock"; echo ok ;;   # no job holds it: what is left running there goes
   stray) stray "$1" "${2:-}" ;;   # stray <dir> [stop]: processes a job left in its folder
+  inventory) inventory ;;         # the simulators and emulator images here (the runner takes it when a job starts)
+  made) made_note "$1" ;;         # made <inventory file>: note what was made since, so gc can delete it once it sits unused
   repo-locks)  # the work tree locks here, one per line: <work tree> <job or -> <age in minutes>
     for l in "$B"/repos/*.lock; do
       [ -d "$l" ] || continue
