@@ -113,6 +113,7 @@ run_job() {
   # screenshots, recordings, logs, reports saved here are fetched back to the orchestrator
   mkdir -p "$d/artifacts"; export SCALEOUT_ARTIFACTS="$d/artifacts" SCALEOUT_JOB_ID="$(basename "$d")"
   date +%s > "$d/started"; touch "$d/heartbeat"
+  bash "$B/bin/ctl" inventory > "$d/devices.before" 2>/dev/null   # simulators and emulator images here now: see `ctl made` below
   local u0 peak u; u0="$(used_mb)"; peak="$u0"
   bash -c "$cmd" < "$d/prompt.md" > "$d/out" 2> "$d/err.log" &
   local cpid=$!; echo "$cpid" > "$d/pid"
@@ -136,6 +137,8 @@ run_job() {
     { echo "# processes the job left running in its folder, stopped when it ended: <pid> <minutes> <command>"; printf '%s\n' "$left"; } > "$d/artifacts/leftovers.txt"
     echo "$(date '+%F %T') $(basename "$d"): stopped $(printf '%s\n' "$left" | wc -l | tr -d ' ') process(es) it left in $wd" >> "$B/runner.log"
   fi
+  # a simulator or emulator image made while the job ran is noted: gc deletes it once nobody used it for some days
+  bash "$B/bin/ctl" made "$d/devices.before" >/dev/null 2>&1; rm -f "$d/devices.before"
   echo "$rc" > "$d/rc"; date +%s > "$d/finished"
 }
 

@@ -1444,6 +1444,87 @@ class E2E(unittest.TestCase):
         self.assertFalse(dead.exists())
         self.assertTrue(alive.exists(), "never a job whose process still runs")
         self.assertFalse(load.exists())
+        for p in (dd / "Live", dd / "Live/info.plist"):   # nothing built in it for five days: the cache of a live workspace goes too
+            os.utime(p, (old, old))
+        self.assertIn("xcode caches 1", c("gc", "3"))
+        self.assertEqual(sorted(p.name for p in dd.iterdir()), ["Unmounted"])
+
+    def test_99f2_gc_drops_what_finished_jobs_leave(self):
+        """Every folder jobs are sent from gets its own repo copy on the node, jobs make emulator images of their own, and
+        a stopped test run leaves gigabytes in the temp folder. gc drops the copies no job of the last days used, the images
+        made while jobs ran once they sit unused (never the last one, never one that was here before), and day-old leftovers."""
+        home = TMP / "left-home"
+        b = home / ".scaleout"
+        for d in ("bin", "jobs", "work", "repos"):
+            (b / d).mkdir(parents=True)
+        ctl = b / "bin/ctl"
+        shutil.copy(ROOT / "node/unix/ctl.sh", ctl)
+        ctl.chmod(0o755)
+        tmp, avd = home / "tmp", home / ".android/avd"
+        tmp.mkdir()
+        avd.mkdir(parents=True)
+        env = {k: v for k, v in os.environ.items() if k not in ("SCALEOUT_NODE_HOME", "DERIVED_DATA", "ANDROID_AVD_HOME")}
+        env.update(HOME=str(home), TMPDIR=str(tmp))
+        c = lambda *a: subprocess.run([str(ctl), *a], env=env, check=True, stdout=subprocess.PIPE).stdout.decode().strip()
+        old = time.time() - 5 * 86400
+        src = TMP / "left-src"
+        src.mkdir()
+        g = lambda *a: subprocess.run(["git", "-C", str(src), *a], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout.decode().strip()
+        g("init", "-q"); g("config", "user.email", "t@t"); g("config", "user.name", "t")
+        (src / "a.txt").write_text("one\n"); g("add", "a.txt"); g("commit", "-qm", "init")
+        sha = g("rev-parse", "HEAD")
+        used, idle, held = (Path(c("repo-init", n)) for n in ("used", "idle", "held"))
+        g("push", "-q", str(used), f"HEAD:refs/scaleout/base/j{time.strftime('%Y%m%d')}-000000-aaaa")   # a job of today
+        g("push", "-q", str(idle), "HEAD:refs/scaleout/base/j20200101-000000-aaaa")                      # only an old job
+        g("push", "-q", str(held), "HEAD:refs/scaleout/base/j20200101-000000-bbbb")
+        c("repo-checkout", "held", sha)                                                                  # ... but a job works in it
+        for p in (used, idle, held):
+            os.utime(p / "scaleout-asked", (old, old))
+        fresh = Path(c("repo-init", "fresh"))                                                            # its first push is on the way
+        for n in ("base", "made-old", "made-new"):
+            (avd / f"{n}.avd").mkdir()
+            (avd / f"{n}.avd/config.ini").write_text("x\n")
+            (avd / f"{n}.ini").write_text("x\n")
+        for n in ("base", "made-old"):
+            for p in (avd / f"{n}.avd/config.ini", avd / f"{n}.avd"):
+                os.utime(p, (old, old))
+        (b / "devices.made").write_text("avd made-old\navd made-new\navd deleted-by-hand\n")
+        for n in ("dart_test.kernel.old", "dart_test.kernel.new", "someone-elses"):
+            (tmp / n).mkdir()
+            (tmp / n / "f").write_text("x")
+        for n in ("dart_test.kernel.old", "someone-elses"):
+            for p in (tmp / n / "f", tmp / n):
+                os.utime(p, (old, old))
+        self.assertIn("repo copies 1, simulators and emulators 0 1, temp 1", c("gc", "3"))
+        self.assertEqual(sorted(p.name for p in (b / "repos").glob("*.git")), ["fresh.git", "held.git", "used.git"])
+        self.assertTrue(fresh.exists())
+        self.assertEqual(sorted(p.name for p in avd.glob("*.ini")), ["base.ini", "made-new.ini"], "idle five days and made by a job: gone")
+        self.assertEqual((b / "devices.made").read_text(), "avd made-new\n")
+        self.assertEqual(sorted(p.name for p in tmp.iterdir()), ["dart_test.kernel.new", "someone-elses"])
+        # the last emulator image stays even when a job made it: without one the node no longer offers `emulator`
+        shutil.rmtree(avd / "base.avd"); (avd / "base.ini").unlink()
+        for p in (avd / "made-new.avd/config.ini", avd / "made-new.avd"):
+            os.utime(p, (old, old))
+        self.assertIn("simulators and emulators 0 0", c("gc", "3"))
+        self.assertTrue((avd / "made-new.ini").exists())
+        # the runner notes what appeared while a job ran; what was here when it started is never noted
+        (b / "devices.made").write_text("")
+        before = b / "before.txt"
+        before.write_text(c("inventory") + "\n")
+        (avd / "by-job.avd").mkdir()
+        (avd / "by-job.ini").write_text("x\n")
+        c("made", str(before))
+        made = (b / "devices.made").read_text().splitlines()
+        self.assertIn("avd by-job", made)
+        self.assertNotIn("avd made-new", made)
+        # short of disk: Android system images no emulator image uses go as well
+        sdk = home / "sdk/system-images"
+        for n in ("android-35/google_apis/arm64-v8a", "android-34/default/x86_64"):
+            (sdk / n).mkdir(parents=True)
+        (avd / "made-new.avd/config.ini").write_text("image.sysdir.1=system-images/android-35/google_apis/arm64-v8a/\n")
+        subprocess.run([str(ctl), "cleanup", "", "0"], env={**env, "ANDROID_HOME": str(home / "sdk")}, check=True, stdout=subprocess.PIPE)
+        self.assertTrue((sdk / "android-35/google_apis/arm64-v8a").exists())
+        self.assertFalse((sdk / "android-34/default/x86_64").exists())
 
 
 

@@ -67,6 +67,8 @@ corrections, small steps. Handing off costs a little (the receiving agent loads 
   `xcrun simctl shutdown <udid>` and `adb -s emulator-<port> emu kill`.
 - Nodes stop what their jobs started when they go idle.
 - The daemon shuts down any simulator or emulator, here and on nodes, after 20 minutes with no test running.
+- In a task, name the simulator or emulator image the project already uses (its E2E config); do not ask for a new one per job.
+  One made while a job ran is deleted after 3 days unused, so a job must not count on finding it again.
 
 ## When a command is blocked here
 If a hook says this machine is short on memory or overloaded, do not retry locally. Send the command to a node as above.
